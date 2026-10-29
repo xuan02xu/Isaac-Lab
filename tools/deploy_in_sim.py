@@ -273,11 +273,13 @@ def main():
     mapper = core.TickMapper()
     q_stand = core.Q_STAND.astype(np.float64)
 
+    imu_s = base.scene["imu"]                    # WaistLink 上的 IMU（env_cfg 的 scene.imu）= 訓練時 policy 讀的來源
+
     def state():
-        """env 0 的真值（numpy）"""
-        d = robot.data
-        return dict(g=d.projected_gravity_b[0].cpu().numpy(), w=d.root_ang_vel_b[0].cpu().numpy(),
-                    quat=d.root_quat_w[0].cpu().numpy(), q=d.joint_pos[0, leg_idx].cpu().numpy(),
+        """env 0 的真值（numpy）。g / w / quat 讀 IMU 感測器（跟訓練一樣），其他讀 robot。"""
+        d, di = robot.data, imu_s.data
+        return dict(g=di.projected_gravity_b[0].cpu().numpy(), w=di.ang_vel_b[0].cpu().numpy(),
+                    quat=di.quat_w[0].cpu().numpy(), q=d.joint_pos[0, leg_idx].cpu().numpy(),
                     v_fwd=float(d.root_lin_vel_b[0, 1]), z=float(d.root_pos_w[0, 2]))
 
     def send(q_cmd):

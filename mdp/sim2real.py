@@ -30,6 +30,7 @@ import torch
 from isaaclab.envs.mdp.actions.actions_cfg import JointPositionActionCfg
 from isaaclab.envs.mdp.actions.joint_actions import JointPositionAction
 from isaaclab.managers import ManagerTermBase, SceneEntityCfg
+from isaaclab.sensors import Imu
 from isaaclab.utils import configclass
 from isaaclab.utils.math import quat_apply_inverse, quat_from_euler_xyz
 
@@ -101,18 +102,17 @@ def randomize_sensor_offsets(
 # =============================================================================
 # 有偏差的感測器（DelayedObs 的 inner 用）
 # =============================================================================
-def imu_ang_vel(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
-    """IMU 量到的角速度：base_link 真值轉到歪掉的 IMU 座標，再加零偏。(N, 3) rad/s"""
-    asset: Articulation = env.scene[asset_cfg.name]
+def imu_ang_vel(env, asset_cfg=SceneEntityCfg("imu")):
+    """IMU 陀螺儀：WaistLink 上的 IMU 角速度（IMU 座標），轉到歪掉的安裝角，再加零偏。(N, 3) rad/s"""
+    imu = env.scene[asset_cfg.name]
     st = _state(env)
-    return quat_apply_inverse(st.imu_quat, asset.data.root_ang_vel_b) + st.gyro_bias
+    return quat_apply_inverse(st.imu_quat, imu.data.ang_vel_b) + st.gyro_bias
 
 
-def imu_gravity(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
-    """IMU 姿態算出來的重力方向：base_link 的 projected_gravity 轉到歪掉的 IMU 座標。(N, 3) 單位向量"""
-    asset: Articulation = env.scene[asset_cfg.name]
-    return quat_apply_inverse(_state(env).imu_quat, asset.data.projected_gravity_b)
-
+def imu_gravity(env, asset_cfg=SceneEntityCfg("imu")):
+    """IMU 姿態算的重力方向（IMU 座標），轉到歪掉的安裝角。(N, 3) 單位向量"""
+    imu = env.scene[asset_cfg.name]
+    return quat_apply_inverse(_state(env).imu_quat, imu.data.projected_gravity_b)
 
 def joint_pos_rel_offset(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
     """馬達「以為」的關節角 − 站姿 = 真實角 − 零點偏移 − 站姿。(N, 12) rad
@@ -139,6 +139,8 @@ _INNER = {
     "joint_pos": joint_pos_rel_offset,
     "joint_vel": _joint_vel_rel,
 }
+# 這兩個 inner 要讀 IMU 感測器（scene 裡的 ImuCfg），不能讀 robot（base_link）
+_IMU_INNERS = ("imu_ang_vel", "imu_gravity")
 
 
 # =============================================================================
@@ -161,6 +163,18 @@ class DelayedObs(ManagerTermBase):
         name = cfg.params["inner"]
         if name not in _INNER:
             raise ValueError(f"[DelayedObs] inner 只能是 {sorted(_INNER)}，收到 {name!r}")
+        # IMU 類的 inner：asset_cfg 一定要指到 IMU 感測器。
+        #   沒帶的話 __call__ 的預設是 SceneEntityCfg("robot") → imu_gravity 會默默讀到 base_link 的
+        #   projected_gravity_b（ArticulationData 也有這個屬性，不會報錯）→ 建環境時就擋下來。
+        if name in _IMU_INNERS:
+            ac = cfg.params.get("asset_cfg")
+            src = env.scene[ac.name] if ac is not None and ac.name in env.scene.keys() else None
+            if not isinstance(src, Imu):
+                raise ValueError(
+                    f"[DelayedObs] inner={name!r} 要讀 IMU 感測器：params 要帶 asset_cfg=SceneEntityCfg(\"imu\")，"
+                    f"而且 scene 裡要有 ImuCfg。現在 asset_cfg={getattr(ac, 'name', None)!r}，"
+                    f"指到的是 {type(src).__name__}"
+                )
         lo, hi = cfg.params.get("delay_ms", (0.0, 0.0))
         if not 0.0 <= lo <= hi:
             raise ValueError(f"[DelayedObs] delay_ms 要 0 ≤ 最小 ≤ 最大，收到 {(lo, hi)}")

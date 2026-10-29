@@ -34,6 +34,7 @@ from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.terrains import TerrainGeneratorCfg
 from isaaclab.utils import configclass
 from isaaclab.utils.noise import AdditiveUniformNoiseCfg as Unoise
+from isaaclab.sensors import ImuCfg
 
 import isaaclab_tasks.manager_based.locomotion.velocity.mdp as mdp   # Isaac Lab 內建的函式
 from isaaclab_tasks.manager_based.locomotion.velocity.velocity_env_cfg import LocomotionVelocityRoughEnvCfg
@@ -56,6 +57,10 @@ from .robot_cfg import FEET_BODY_NAMES, KID_CFG, LEG_JOINT_NAMES, TORSO_BODY_NAM
 LEGS = SceneEntityCfg("robot", joint_names=LEG_JOINT_NAMES, preserve_order=True)
 FEET = SceneEntityCfg("robot", body_names=FEET_BODY_NAMES, preserve_order=True)
 FEET_CONTACT = SceneEntityCfg("contact_forces", body_names=FEET_BODY_NAMES, preserve_order=True)
+# IMU 感測器（__post_init__ 裡的 self.scene.imu，掛在 WaistLink）。
+#      DelayedObs 的 imu_ang_vel / imu_gravity 一定要帶這個；沒帶或指錯，建環境時
+#      sim2real.DelayedObs.__init__ 會直接報錯（不然 imu_gravity 會默默讀到 base_link）。
+IMU = SceneEntityCfg("imu")
 
 # 關節名稱分組（給個別 reward 用）。USD 的命名：hip_joint = 髖 yaw、ass = 髖 roll、thight = 髖 pitch、
 # calves = 膝、ankle = 踝 pitch、soles_of_feet = 踝 roll
@@ -188,14 +193,14 @@ class ObservationsCfg:
 
         # IMU、關節的觀測都經過 s2r.DelayedObs：先加感測器偏差（IMU 安裝角 / 零偏、關節零點），再延遲 OBS_DELAY_MS，
         # 最後才加下面的雜訊。項目名稱和順序不變（contract 只管這兩個）。
-        # 機身角速度（IMU 陀螺儀），機身座標，rad/s；雜訊 ±0.2
+        # 機身角速度（WaistLink 上的 IMU 陀螺儀），IMU 座標，rad/s；雜訊 ±0.2
         base_ang_vel = ObsTerm(
-            func=s2r.DelayedObs, params={"inner": "imu_ang_vel", "delay_ms": OBS_DELAY_MS},
+            func=s2r.DelayedObs, params={"inner": "imu_ang_vel", "delay_ms": OBS_DELAY_MS, "asset_cfg": IMU},
             noise=Unoise(n_min=-0.2, n_max=0.2),
         )
-        # 重力方向在機身座標的投影（IMU 姿態算出來），站直時 ≈ (0, 0, −1)
+        # 重力方向在 IMU 座標的投影（WaistLink 上的 IMU 姿態），站直時 ≈ (0, 0, −1)
         projected_gravity = ObsTerm(
-            func=s2r.DelayedObs, params={"inner": "imu_gravity", "delay_ms": OBS_DELAY_MS},
+            func=s2r.DelayedObs, params={"inner": "imu_gravity", "delay_ms": OBS_DELAY_MS, "asset_cfg": IMU},
             noise=Unoise(n_min=-0.05, n_max=0.05),
         )
         # 速度指令 [前後(+前), 左右(+左), yaw(+左轉)]（實機來自搖桿 / 鍵盤），不加雜訊
@@ -631,6 +636,12 @@ class KIDEnvCfg(LocomotionVelocityRoughEnvCfg):
         # ── 場景 ──────────────────────────────────────────────────────
         # .copy()：下面會改腿部馬達的延遲，不複製的話會改到全域的 KID_CFG
         self.scene.robot = KID_CFG.copy()                   # robot_cfg.py
+        # IMU 掛在軀幹 WaistLink（實機 IMU 裝在這裡），每個物理步更新
+        self.scene.imu = ImuCfg(
+            prim_path="{ENV_REGEX_NS}/Robot/WaistLink",
+            offset=ImuCfg.OffsetCfg(pos=(0.0, 0.0, 0.0), rot=(1.0, 0.0, 0.0, 0.0)),
+            update_period=0.0,          # 0 = 每次 scene.update 都更新（= 每個物理步）
+        )
         # 控制延遲：ms → 物理步（上面已經把 sim.dt 設好）
         legs = self.scene.robot.actuators["legs"]
         legs.min_delay, legs.max_delay = (int(round(ms / 1000.0 / self.sim.dt)) for ms in DELAY_MS)
