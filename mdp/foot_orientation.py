@@ -45,7 +45,7 @@ from isaaclab.managers import ManagerTermBase
 from isaaclab.utils.math import quat_apply, quat_apply_inverse, quat_inv, quat_mul, yaw_quat
 
 from .. import contract as C
-from .gait_clock import _LEFT_AXIS, _LEFT_SIGN, _in_contact, is_standing, leg_phase
+from .gait_clock import _LEFT_AXIS, _LEFT_SIGN, _in_contact, is_standing, leg_phase, posture_free, posture_scale, push_grace
 
 if TYPE_CHECKING:
     from isaaclab.assets import Articulation
@@ -110,11 +110,13 @@ class FeetRollL2(_FootTiltTerm):
     支撐腳：平地上 roll ≠ 0 代表只用腳掌邊緣踩地。腳踝 roll 照樣可以出力平衡，
             那是靠「機身相對腳掌」轉，不需要腳掌本身歪。
     擺動腳：一起罰 → 落地前就是平的，不會用腳掌邊緣去碰地。
+    被手往左右推斜 / 剛放手時不罰（mdp/hand_hold.py）：那時候用腳掌邊緣撐是手造成的。
+    剛被推過（push_robot）乘 grace_scale（2026-11-02，KID_GRACE_SCALE）：跨步落腳時腳掌難免歪一點。
     """
 
-    def __call__(self, env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    def __call__(self, env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, grace_scale: float = 1.0) -> torch.Tensor:
         _, roll = self._tilt(env.scene[asset_cfg.name], asset_cfg)
-        return torch.square(roll).sum(dim=1)                                  # 兩隻腳加總，(N,)
+        return torch.square(roll).sum(dim=1) * posture_scale(env, grace_scale)  # 兩隻腳加總，(N,)
 
 
 # 參考曲線：(腳的相位, 腳掌 pitch [rad])，線性內插、週期性（第一點和最後一點要同值）。
@@ -185,7 +187,12 @@ class FootPitchReference(_FootTiltTerm):
         # knots 參數只在 __init__ 讀（存成 self.kx / self.ky），這裡列出來是因為 manager 會把 params 全部傳進來
         pitch, _ = self._tilt(env.scene[asset_cfg.name], asset_cfg)
         err = pitch - self.reference(env, full_speed)                        # (N, 2) 跟參考差多少
-        return torch.exp(-torch.square(err) / sigma**2).sum(dim=1)
+        r = torch.exp(-torch.square(err) / sigma**2).sum(dim=1)
+        # 被手推斜（腳跟 / 腳尖離地是手造成的）/ 剛放手 → 這項不評分，直接給滿分（每隻腳 1 分）。
+        #   給 0 也一樣不會鼓勵對抗，但滿分讓「被扶著」的 reward 跟平常站好時一致，value 比較好估。
+        # 剛被推過（push_grace，2026-11-02）也給滿分：站立模式參考是「腳掌平貼」，跨步抬腳一定會偏離。
+        free = posture_free(env) | push_grace(env)
+        return torch.where(free, torch.full_like(r, float(pitch.shape[1])), r)
 
 
 def feet_touchdown_chatter(

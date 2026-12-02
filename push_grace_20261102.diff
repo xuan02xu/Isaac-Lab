@@ -1,0 +1,405 @@
+--- a/mdp/gait_clock.py
++++ b/mdp/gait_clock.py
+@@ -66,10 +66,13 @@
+     "feet_swing_height_curve_rel",
+     "feet_distance_signed",
+     "swing_joint_deviation",
++    "joint_deviation_l1_grace",
+     "recently_pushed",
+     "being_held",
+     "hold_recovering",
+     "posture_free",
++    "push_grace",
++    "posture_scale",
+     "stand_still",
+     "stand_feet_air",
+     "stand_joint_vel_l2",
+@@ -170,6 +173,28 @@
+     return being_held(env) | hold_recovering(env)
+ 
+ 
++def push_grace(env: ManagerBasedRLEnv) -> torch.Tensor:
++    """剛被推過（recently_pushed）或剛被手放開（hold_recovering）的 grace 內。(N,) bool（2026-11-02）
++
++    這段時間要讓 policy 可以抬腳、跨一步站穩 → 會阻止跨步的 reward 暫停或降權：
++        gait_contact / foot_pitch_ref 給滿分、gait_swing_height / swing_hip_roll ×0、
++        flat_orientation_l2 / base_pitch_backward / feet_roll / joint_deviation_hip_roll ×grace_scale（KID_GRACE_SCALE）
++    以前只有 stand_* 會暫停，其他照算 → 抬腳就被罰，MuJoCo 往前推 0.4 m/s 完全不跨步、直接倒。
++    """
++    return recently_pushed(env) | hold_recovering(env)
++
++
++def posture_scale(env: ManagerBasedRLEnv, grace_scale: float) -> torch.Tensor:
++    """姿態懲罰（機身傾斜、腳掌 roll）的倍率。(N,) float
++
++    被手扶著 / 剛放手（posture_free）= 0（跟以前一樣）、剛被推過 = grace_scale、其他 = 1。
++    剛放手同時也在 push_grace 裡，posture_free 優先 → 還是 0。
++    """
++    one = torch.ones_like(env.episode_length_buf, dtype=torch.float)
++    scale = torch.where(push_grace(env), torch.full_like(one, grace_scale), one)
++    return scale * (~posture_free(env)).float()
++
++
+ def _stand_penalty_on(env: ManagerBasedRLEnv, vel_thresh: float, ang_thresh: float) -> torch.Tensor:
+     """站立懲罰要不要算：站立模式、而且不是剛被推過 / 剛被手放開（這段時間可以大動作、跨步保持平衡）。(N,) float
+ 
+@@ -259,10 +284,12 @@
+ 
+     = unitree_rl_gym 的 _reward_contact：res += ~(contact ^ is_stance)
+     ⚠️ sensor_cfg 的 body 順序必須是 [左, 右]（用 FEET_BODY_NAMES + preserve_order=True）。
++    被推 / 剛放手的 grace 內（push_grace）給滿分：站立模式時鐘凍結在雙腳支撐，照算的話跨一步就扣分。
+     """
+     in_contact = _in_contact(env, sensor_cfg)                                  # (N, 2) 實際有沒有著地
+     is_stance = leg_phase(env, period, offset) < stance_ratio                  # (N, 2) 時鐘說該不該著地
+-    return (~(in_contact ^ is_stance)).float().sum(dim=1)                      # XOR = 不一致，取反 = 一致
++    r = (~(in_contact ^ is_stance)).float().sum(dim=1)                         # XOR = 不一致，取反 = 一致
++    return torch.where(push_grace(env), torch.full_like(r, float(in_contact.shape[1])), r)
+ 
+ 
+ def feet_swing_height_rel(
+@@ -336,6 +363,7 @@
+     腳部 [左, 右] 順序必須跟 leg_phase() 一致。
+     仍用另一隻腳的 link 原點當高度零點，沿用舊 Reward 的量法，不改 USD 座標定義。
+     擺動腳採時鐘遮罩，不能以『故意不離地』避開這項懲罰；支撐腳不計分。
++    被推 / 剛放手的 grace 內（push_grace）不罰：站立模式目標高度是 0，跨一步抬腳就會被罰。
+     """
+     _ = sensor_cfg  # 保留對既有 params 的介面，這項 reward 不以接觸力決定遮罩。
+     phase = leg_phase(env, period, offset)                                # (N, 2)
+@@ -344,7 +372,8 @@
+     asset: Articulation = env.scene[asset_cfg.name]
+     z = asset.data.body_pos_w[:, asset_cfg.body_ids, 2]                  # (N, 2)
+     relative_height = z - z.flip(dims=[1])                               # 相對另一隻腳
+-    return (torch.square(relative_height - target) * swing).sum(dim=1)   # (N,)
++    err = (torch.square(relative_height - target) * swing).sum(dim=1)    # (N,)
++    return err * (~push_grace(env)).float()
+ 
+ 
+ def feet_distance_signed(
+@@ -386,6 +415,7 @@
+     跟 joint_deviation_hip_roll 的差別：那一項整個步態週期都罰；
+     支撐腳需要 roll 把重心移到腳上（罰太重會站不穩），擺動腳不需要 → 這一項只罰擺動腳。
+     有側移指令（|橫向| ≥ lat_cmd_thresh m/s）時整項不罰：側移本來就要靠擺動腳的 roll 把腳往旁邊放。
++    被推 / 剛放手的 grace 內（push_grace）也不罰：被往側邊推時要靠擺動腳的 roll 往旁邊跨。
+ 
+     asset_cfg 的關節、sensor_cfg 的腳，順序都必須是 [左, 右]（preserve_order=True）。
+     """
+@@ -394,7 +424,25 @@
+     dev = (asset.data.joint_pos[:, ids] - asset.data.default_joint_pos[:, ids]).abs()   # (N, 2) [左, 右]
+     swing = (~_in_contact(env, sensor_cfg)).float()                                     # (N, 2) 離地 = 1
+     lat = env.command_manager.get_command("base_velocity")[:, left_axis].abs()          # 側移指令的大小
+-    return (dev * swing).sum(dim=1) * (lat < lat_cmd_thresh).float()                    # 有側移指令就整項 = 0
++    pen = (dev * swing).sum(dim=1) * (lat < lat_cmd_thresh).float()                     # 有側移指令就整項 = 0
++    return pen * (~push_grace(env)).float()
++
++
++def joint_deviation_l1_grace(
++    env: ManagerBasedRLEnv,
++    asset_cfg: SceneEntityCfg,
++    grace_scale: float = 1.0,
++) -> torch.Tensor:
++    """= Isaac Lab 內建的 joint_deviation_l1（關節偏離預設角的 L1），被推 / 剛放手的 grace 內乘 grace_scale。
++
++    給 joint_deviation_hip_roll 用（2026-11-02）：被往側邊推時要張開髖 roll 跨步，整項照罰會壓住跨步。
++    grace_scale = 1 → 跟內建的完全一樣。
++    """
++    asset: Articulation = env.scene[asset_cfg.name]
++    angle = asset.data.joint_pos[:, asset_cfg.joint_ids] - asset.data.default_joint_pos[:, asset_cfg.joint_ids]
++    pen = torch.sum(torch.abs(angle), dim=1)                                            # 內建版本的式子
++    one = torch.ones_like(pen)
++    return pen * torch.where(push_grace(env), torch.full_like(one, grace_scale), one)
+ 
+ 
+ def stand_still(
+--- a/mdp/posture.py
++++ b/mdp/posture.py
+@@ -5,6 +5,7 @@
+ 
+ base_pitch_backward_l2：只罰「後仰」，不罰前傾。
+ flat_orientation_l2   ：內建的同名函式 + 被手扶著時不罰（2026-10-29，mdp/hand_hold.py）。
++兩項都在剛被推過時乘 grace_scale（2026-11-02，KID_GRACE_SCALE，gait_clock.posture_scale）。
+ BaseHeightLow         ：機身比站姿低超過 tolerance 的部分取平方（只罰蹲太低）。
+ 
+ 為什麼不用內建的 flat_orientation_l2：它罰 (重力在機身 xy 的分量)²，前傾後仰一樣罰，而且很弱 ——
+@@ -21,7 +22,7 @@
+ from isaaclab.managers import SceneEntityCfg
+ 
+ from .. import contract as C
+-from .gait_clock import BaseHeightOverStanceFoot, posture_free
++from .gait_clock import BaseHeightOverStanceFoot, posture_scale
+ 
+ if TYPE_CHECKING:
+     from isaaclab.assets import Articulation
+@@ -34,6 +35,7 @@
+     env: ManagerBasedRLEnv,
+     max_back: float = 0.0,
+     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
++    grace_scale: float = 1.0,
+ ) -> torch.Tensor:
+     """機身後仰角超過 max_back 的部分，取平方（權重給負值）。
+ 
+@@ -49,17 +51,19 @@
+     back = torch.asin((-g_fwd).clamp(-1.0, 1.0))                  # clamp 防浮點誤差讓 asin 超出定義域
+     pen = torch.square((back - max_back).clamp(min=0.0))          # 只留「比門檻更後仰」的部分
+     # 被手往後推著 / 剛放手（mdp/hand_hold.py）→ 不罰：後仰是手造成的，罰了只會教它跟手對抗
+-    return pen * (~posture_free(env)).float()
++    # 剛被推過（push_robot）→ ×grace_scale：跨步時機身會晃，照罰會壓住跨步
++    return pen * posture_scale(env, grace_scale)
+ 
+ 
+ def flat_orientation_l2(
+     env: ManagerBasedRLEnv,
+     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
++    grace_scale: float = 1.0,
+ ) -> torch.Tensor:
+-    """= Isaac Lab 內建的 flat_orientation_l2（重力在機身 xy 的分量²），但被手扶著 / 剛放手時不罰。"""
++    """= Isaac Lab 內建的 flat_orientation_l2（重力在機身 xy 的分量²），但被手扶著 / 剛放手時不罰、剛被推過乘 grace_scale。"""
+     asset: Articulation = env.scene[asset_cfg.name]
+     pen = torch.sum(torch.square(asset.data.projected_gravity_b[:, :2]), dim=1)
+-    return pen * (~posture_free(env)).float()
++    return pen * posture_scale(env, grace_scale)
+ 
+ 
+ class BaseHeightLow(BaseHeightOverStanceFoot):
+--- a/mdp/foot_orientation.py
++++ b/mdp/foot_orientation.py
+@@ -45,7 +45,7 @@
+ from isaaclab.utils.math import quat_apply, quat_apply_inverse, quat_inv, quat_mul, yaw_quat
+ 
+ from .. import contract as C
+-from .gait_clock import _LEFT_AXIS, _LEFT_SIGN, _in_contact, is_standing, leg_phase, posture_free
++from .gait_clock import _LEFT_AXIS, _LEFT_SIGN, _in_contact, is_standing, leg_phase, posture_free, posture_scale, push_grace
+ 
+ if TYPE_CHECKING:
+     from isaaclab.assets import Articulation
+@@ -111,11 +111,12 @@
+             那是靠「機身相對腳掌」轉，不需要腳掌本身歪。
+     擺動腳：一起罰 → 落地前就是平的，不會用腳掌邊緣去碰地。
+     被手往左右推斜 / 剛放手時不罰（mdp/hand_hold.py）：那時候用腳掌邊緣撐是手造成的。
++    剛被推過（push_robot）乘 grace_scale（2026-11-02，KID_GRACE_SCALE）：跨步落腳時腳掌難免歪一點。
+     """
+ 
+-    def __call__(self, env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg) -> torch.Tensor:
++    def __call__(self, env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, grace_scale: float = 1.0) -> torch.Tensor:
+         _, roll = self._tilt(env.scene[asset_cfg.name], asset_cfg)
+-        return torch.square(roll).sum(dim=1) * (~posture_free(env)).float()  # 兩隻腳加總，(N,)
++        return torch.square(roll).sum(dim=1) * posture_scale(env, grace_scale)  # 兩隻腳加總，(N,)
+ 
+ 
+ # 參考曲線：(腳的相位, 腳掌 pitch [rad])，線性內插、週期性（第一點和最後一點要同值）。
+@@ -189,7 +190,9 @@
+         r = torch.exp(-torch.square(err) / sigma**2).sum(dim=1)
+         # 被手推斜（腳跟 / 腳尖離地是手造成的）/ 剛放手 → 這項不評分，直接給滿分（每隻腳 1 分）。
+         #   給 0 也一樣不會鼓勵對抗，但滿分讓「被扶著」的 reward 跟平常站好時一致，value 比較好估。
+-        return torch.where(posture_free(env), torch.full_like(r, float(pitch.shape[1])), r)
++        # 剛被推過（push_grace，2026-11-02）也給滿分：站立模式參考是「腳掌平貼」，跨步抬腳一定會偏離。
++        free = posture_free(env) | push_grace(env)
++        return torch.where(free, torch.full_like(r, float(pitch.shape[1])), r)
+ 
+ 
+ def feet_touchdown_chatter(
+--- a/env_cfg.py
++++ b/env_cfg.py
+@@ -128,6 +128,13 @@
+ # 被推之後幾秒內暫停站立懲罰（stand_still / stand_feet_air / stand_joint_vel / stand_action / stand_action_asym），
+ #   讓 policy 可以用力抵抗、必要時跨一步，時間到再回到站姿。0 = 不暫停（被推也只能原地硬撐）。
+ PUSH_GRACE_S = _env_pos("KID_PUSH_GRACE_S", 1.0)
++# 同一段 grace 內（被推之後、或手放開之後）會阻止跨步的 reward 也放寬（2026-11-02，gait_clock.push_grace）：
++#   gait_contact / foot_pitch_ref 給滿分、gait_swing_height / swing_hip_roll 不罰，
++#   flat_orientation_l2 / base_pitch_backward / feet_roll / joint_deviation_hip_roll 乘這個倍率（被手扶著時姿態三項還是 0）。
++#   MuJoCo 實測：之前的 policy 被推完全不跨步，往前推 0.4 m/s 就倒。1 = 不降權。
++GRACE_SCALE = _env_pos("KID_GRACE_SCALE", 0.2)
++if GRACE_SCALE > 1.0:
++    raise ValueError(f"KID_GRACE_SCALE 要在 0~1 之間，收到 {GRACE_SCALE}")
+ # 指令 = 0（站立模式）的機器人比例。專門練「站著被推」時可以加大，例如 KID_STAND_RATIO=0.5。
+ STAND_RATIO = _env_pos("KID_STAND_RATIO", 0.2)
+ # 原地踏步模式被抽到的權重（跟其他模式一起正規化，見 CommandsCfg）。0 = 不練原地踏步。
+@@ -439,7 +446,7 @@
+     # ── 腳掌姿態：像人一樣「腳跟著地 → 前腳掌壓下 → 腳尖推離」、左右不歪（見 mdp/foot_orientation.py）──
+     # 腳掌 roll²，整個週期都罰。roll 0.2 rad（11°）兩隻腳 → 每步扣 0.4
+     # （model_300 實測支撐期 roll 平均 < 1°、最大 6.7° → 這項有效，保留）
+-    feet_roll = RewTerm(func=foot.FeetRollL2, weight=-5.0, params={"asset_cfg": FEET})
++    feet_roll = RewTerm(func=foot.FeetRollL2, weight=-5.0, params={"asset_cfg": FEET, "grace_scale": GRACE_SCALE})
+     # 腳掌 pitch 追步態相位的參考曲線（foot.PITCH_REF_KNOTS）。每步每隻腳最多 1 分。
+     # 取代第一版的 heel_strike / feet_flat_stance（被「一直點地」鑽漏洞，見 foot_orientation.py 開頭）
+     foot_pitch_ref = RewTerm(
+@@ -460,10 +467,13 @@
+     lin_vel_z_l2 = RewTerm(func=mdp.lin_vel_z_l2, weight=-0.2)            # 上下彈跳
+     ang_vel_xy_l2 = RewTerm(func=mdp.ang_vel_xy_l2, weight=-0.05)         # 前後左右晃
+     # 軀幹傾斜。2026-10-29：換成 posture.flat_orientation_l2（= 內建的同一個式子 + 被手扶著時不罰）
+-    flat_orientation_l2 = RewTerm(func=posture.flat_orientation_l2, weight=-1.0)
++    # 2026-11-02：剛被推過乘 GRACE_SCALE（KID_GRACE_SCALE），下面 base_pitch_backward、feet_roll、joint_deviation_hip_roll 一樣
++    flat_orientation_l2 = RewTerm(func=posture.flat_orientation_l2, weight=-1.0, params={"grace_scale": GRACE_SCALE})
+     # 只罰後仰（2026-10-09）：model_2099 走路時機身平均後仰 7.3°，上面那項每步只扣 0.016。
+     # max_back −0.03：前傾 1.7° 以內也罰一點 → 停在直立或稍微前傾。後仰 7.3° 時每步扣 0.5
+-    base_pitch_backward = RewTerm(func=posture.base_pitch_backward_l2, weight=-20.0, params={"max_back": -0.03})
++    base_pitch_backward = RewTerm(
++        func=posture.base_pitch_backward_l2, weight=-20.0, params={"max_back": -0.03, "grace_scale": GRACE_SCALE}
++    )
+     # 動作抖動。2026-10-12：−0.005 → −0.02。model_4096 站立時 25 Hz（= policy 頻率的一半，每一步正負翻轉）、
+     # model_4595 16.5 Hz；−0.005 時每步只扣約 0.003，等於沒罰。走路的正常動作變化約扣 0.05
+     action_rate_l2 = RewTerm(func=mdp.action_rate_l2, weight=-0.02)
+@@ -489,8 +499,11 @@
+     joint_deviation_hip_yaw = RewTerm(
+         func=mdp.joint_deviation_l1, weight=-0.1, params={"asset_cfg": SceneEntityCfg("robot", joint_names=HIP_YAW)}
+     )
++    # 2026-11-02：換成 clock.joint_deviation_l1_grace（= 內建的同一個式子 + 剛被推過乘 GRACE_SCALE）
+     joint_deviation_hip_roll = RewTerm(
+-        func=mdp.joint_deviation_l1, weight=-0.5, params={"asset_cfg": SceneEntityCfg("robot", joint_names=HIP_ROLL)}
++        func=clock.joint_deviation_l1_grace,
++        weight=-0.5,
++        params={"asset_cfg": SceneEntityCfg("robot", joint_names=HIP_ROLL), "grace_scale": GRACE_SCALE},
+     )
+     # 腳離地時再額外罰髖 roll（側移指令時不罰）。上面那項整個週期都罰、不能太重（支撐腳要靠 roll 移重心）；
+     # 這項只管擺動腳 → 抬腳時腿保持站姿的 roll，不往外甩。model_700 擺動期偏離約 0.06~0.12 rad。
+@@ -696,6 +709,8 @@
+         print(f"[KIDEnvCfg] 推力 ±{PUSH_VEL:g} m/s（KID_PUSH）、每 {PUSH_INTERVAL_S[0]:g}~{PUSH_INTERVAL_S[1]:g} s"
+               f"（KID_PUSH_INTERVAL）、被推後 {PUSH_GRACE_S:g} s 不算站立懲罰（KID_PUSH_GRACE_S）、"
+               f"站立比例 {STAND_RATIO:g}（KID_STAND_RATIO）")
++        print(f"[KIDEnvCfg] 被推 / 放手後的 grace 內：步態時鐘三項 + foot_pitch_ref 放寬、"
++              f"姿態 / 髖 roll 懲罰 ×{GRACE_SCALE:g}（KID_GRACE_SCALE）")
+         if self.events.hand_hold is None:
+             print("[KIDEnvCfg] 用手推：關（KID_HOLD=0）")
+         else:
+--- a/tools/test_offline.py
++++ b/tools/test_offline.py
+@@ -742,6 +742,140 @@
+ check("沒開手（沒有 _kid_hold）→ 全部照舊", gc.posture_free(env).tolist() == [False] * 3
+       and gc._stand_penalty_on(env, gc.STAND_VEL_THRESH, gc.STAND_ANG_THRESH).tolist() == [1.0] * 3)
+ 
++print("== 被推之後的 grace（gait_clock.push_grace，2026-11-02）==")
++foot = load("kidt.mdp.foot_orientation", f"{PKG}/mdp/foot_orientation.py")
++# 7 台，全部前進 0.3 m/s、兩隻腳都離地、髖 roll / 腳掌 / 機身都歪一點 → 每一項都有「非 0、非滿分」的值，比較才有意義
++#   0 = 沒事、1 = 剛被推（grace 內）、2 = 被推過但 grace 已過、3 = 上一個 episode 被推（reset 後不算）
++#   4 = 正在被手扶、5 = 手剛放開（grace 內）、6 = 正在被手扶 + 剛被推
++N7 = 7
++GS = 0.2                                               # = env_cfg 的 KID_GRACE_SCALE 預設值
++steps7 = [110, 110, 110, 10, 110, 110, 110]            # 110 % 30 = 20 → 左腳該擺動；10 → 右腳該擺動
++jp7 = torch.zeros(N7, 12); jp7[:, 1] = 0.2; jp7[:, 7] = -0.15
++env = make_env(walk.repeat(N7, 1), steps7, contact=torch.zeros(N7, 2, dtype=torch.bool), jp=jp7)
++env.device = "cpu"
++robot7 = env.scene["robot"]
++FEETQ = SimpleNamespace(name="robot", body_ids=[0, 1])
++ROBOT = SimpleNamespace(name="robot")
++HIPR = SimpleNamespace(name="robot", joint_ids=[1, 7])
++robot7.data.body_quat_w = torch.tensor([1.0, 0.0, 0.0, 0.0]).repeat(N7, 2, 1)     # 建 term 時腳掌水平（__init__ 會檢查）
++roll_t = foot.FeetRollL2(SimpleNamespace(params={"asset_cfg": FEETQ}), env)
++pitch_t = foot.FootPitchReference(SimpleNamespace(params={"asset_cfg": FEETQ}), env)
++rl = torch.linspace(-0.1, 0.1, N7 * 2); pt = torch.linspace(0.12, -0.05, N7 * 2)
++robot7.data.body_quat_w = ilmath.quat_from_euler_xyz(rl, pt, torch.zeros(N7 * 2)).view(N7, 2, 4)
++back10 = math.radians(10)
++robot7.data.projected_gravity_b = torch.tensor([[-math.sin(back10), 0.05, -math.cos(back10)]]).repeat(N7, 1)
++env.common_step_counter = 1000
++env._kid_push = SimpleNamespace(step=torch.tensor([-10**9, 995, 940, 980, -10**9, -10**9, 995]), grace_steps=50)
++F_, T_ = False, True
++env._kid_hold = SimpleNamespace(active=torch.tensor([F_, F_, F_, F_, T_, F_, T_]),
++                                recovering=torch.tensor([F_, F_, F_, F_, F_, T_, F_]), force_w=torch.zeros(N7, 3))
++pg = gc.push_grace(env)
++check("push_grace：剛被推 / 手剛放開 = True；grace 已過、上一個 episode 被推、只是被扶著 = False",
++      pg.tolist() == [F_, T_, F_, F_, F_, T_, T_], pg.tolist())
++
++# 「改之前」的值：照 2026-11-02 以前的程式逐行寫出來（沒有 push_grace，只有 posture_free）
++pf = gc.posture_free(env)
++keep = (~pf).float()
++ph = gc.leg_phase(env)
++inc = gc._in_contact(env, FEETC)
++z = robot7.data.body_pos_w[:, [0, 1], 2]
++pitch7, _ = pitch_t._tilt(robot7, FEETQ)
++_, roll7 = roll_t._tilt(robot7, FEETQ)
++dev7 = (robot7.data.joint_pos[:, [1, 7]] - robot7.data.default_joint_pos[:, [1, 7]])
++g7 = robot7.data.projected_gravity_b
++raw = {   # 姿態三項 + 髖 roll 乘遮罩之前的值
++    "feet_roll": torch.square(roll7).sum(dim=1),
++    "flat_orientation_l2": torch.sum(torch.square(g7[:, :2]), dim=1),
++    "base_pitch_backward": torch.square((torch.asin((-g7[:, 0]).clamp(-1.0, 1.0)) + 0.03).clamp(min=0.0)),
++    "joint_deviation_hip_roll": torch.sum(torch.abs(dev7), dim=1),
++}
++r_pitch = torch.exp(-torch.square(pitch7 - pitch_t.reference(env, 0.3)) / 0.1**2).sum(dim=1)
++old = {
++    "gait_contact": (~(inc ^ (ph < gc.STANCE_RATIO))).float().sum(dim=1),
++    "gait_swing_height": (torch.square(z - z.flip(dims=[1]) - gc.swing_height_reference(ph, 0.03))
++                          * (ph >= gc.STANCE_RATIO).float()).sum(dim=1),
++    "swing_hip_roll": (dev7.abs() * (~inc).float()).sum(dim=1) * (walk[:, 1].abs() < 0.05).float(),
++    "foot_pitch_ref": torch.where(pf, torch.full_like(r_pitch, 2.0), r_pitch),
++    "feet_roll": raw["feet_roll"] * keep,
++    "flat_orientation_l2": raw["flat_orientation_l2"] * keep,
++    "base_pitch_backward": raw["base_pitch_backward"] * keep,
++    "joint_deviation_hip_roll": raw["joint_deviation_hip_roll"],
++}
++
++
++def new_terms(e, gs=GS):
++    """改之後的 8 項（參數跟 env_cfg.RewardsCfg 一樣）。"""
++    return {
++        "gait_contact": gc.feet_contact_schedule(e, FEETC),
++        "gait_swing_height": gc.feet_swing_height_curve_rel(e, FEETC, FEET, target_height=0.03),
++        "swing_hip_roll": gc.swing_joint_deviation(e, FEETC, HIPR),
++        "foot_pitch_ref": pitch_t(e, FEETQ, sigma=0.1, full_speed=0.3),
++        "feet_roll": roll_t(e, FEETQ, grace_scale=gs),
++        "flat_orientation_l2": posture.flat_orientation_l2(e, asset_cfg=ROBOT, grace_scale=gs),
++        "base_pitch_backward": posture.base_pitch_backward_l2(e, max_back=-0.03, asset_cfg=ROBOT, grace_scale=gs),
++        "joint_deviation_hip_roll": gc.joint_deviation_l1_grace(e, HIPR, grace_scale=gs),
++    }
++
++
++new = new_terms(env)
++quiet = [0, 2, 3, 4]                                   # 沒在 grace 內的
++for k in old:
++    check(f"沒被推（第 0/2/3/4 台）：{k} 跟改之前完全相等", torch.equal(new[k][quiet], old[k][quiet]),
++          f"新 {new[k][quiet].tolist()} / 舊 {old[k][quiet].tolist()}")
++check("（前提）第 1 台改之前的值不是滿分 / 0，下面的比較才有意義",
++      old["gait_contact"][1] < 2 and old["gait_swing_height"][1] > 0 and old["swing_hip_roll"][1] > 0
++      and old["foot_pitch_ref"][1] < 2 and all(raw[k][1] > 0 for k in raw), {k: round(float(v[1]), 5) for k, v in old.items()})
++full_or_zero = {"gait_contact": 2.0, "gait_swing_height": 0.0, "swing_hip_roll": 0.0, "foot_pitch_ref": 2.0}
++for k, want in full_or_zero.items():
++    check(f"剛被推（第 1 台）：{k} = {want:g}", float(new[k][1]) == want, float(new[k][1]))
++for k in raw:
++    check(f"剛被推（第 1 台）：{k} = 改之前 × {GS:g}", torch.allclose(new[k][1], old[k][1] * GS, rtol=1e-6, atol=0.0),
++          f"{float(new[k][1]):.6g} / {float(old[k][1]):.6g}")
++for k in ("feet_roll", "flat_orientation_l2", "base_pitch_backward"):
++    check(f"被手扶著 / 剛放手 / 扶著 + 剛被推（第 4/5/6 台）：{k} 還是 0", new[k][[4, 5, 6]].tolist() == [0.0] * 3,
++          new[k][[4, 5, 6]].tolist())
++check("手剛放開（第 5 台，也在 push_grace 裡）：步態三項 + foot_pitch_ref 放寬、髖 roll × grace_scale",
++      [float(new[k][5]) for k in full_or_zero] == list(full_or_zero.values())
++      and torch.allclose(new["joint_deviation_hip_roll"][5], raw["joint_deviation_hip_roll"][5] * GS, rtol=1e-6, atol=0.0))
++check("只是被扶著（第 4 台）：髖 roll 照罰（跟以前一樣）",
++      torch.equal(new["joint_deviation_hip_roll"][4], raw["joint_deviation_hip_roll"][4]))
++new1 = new_terms(env, gs=1.0)
++check("grace_scale = 1 → 姿態三項 + 髖 roll 每一台都跟改之前一樣",
++      all(torch.equal(new1[k], old[k]) for k in raw))
++del env._kid_push, env._kid_hold
++new0 = new_terms(env)
++old0 = {**old, "foot_pitch_ref": r_pitch, **raw}       # 沒開手 → 改之前也沒有任何遮罩
++check("沒開推力、沒開手（沒有 _kid_push / _kid_hold）→ 8 項每一台都跟改之前一樣",
++      all(torch.equal(new0[k], old0[k]) for k in old0))
++
++# env_cfg.py：4 項有把 GRACE_SCALE 傳進去、髖 roll 換成包裝函式、KID_GRACE_SCALE 預設 0.2（用 AST 讀原始碼）
++_src = open(f"{PKG}/env_cfg.py", encoding="utf-8").read()
++_tree = ast.parse(_src)
++_rew = next(n for n in _tree.body if isinstance(n, ast.ClassDef) and n.name == "RewardsCfg")
++_terms = {n.targets[0].id: n.value for n in _rew.body if isinstance(n, ast.Assign)}
++
++
++def _param(term, key):
++    """RewTerm(..., params={...}) 裡某個 key 的 AST 節點（沒有 = None）。"""
++    for kw in _terms[term].keywords:
++        if kw.arg == "params" and isinstance(kw.value, ast.Dict):
++            for k_, v_ in zip(kw.value.keys, kw.value.values):
++                if isinstance(k_, ast.Constant) and k_.value == key:
++                    return v_
++    return None
++
++
++_gs_ok = [t for t in ("flat_orientation_l2", "base_pitch_backward", "feet_roll", "joint_deviation_hip_roll")
++          if isinstance(_param(t, "grace_scale"), ast.Name) and _param(t, "grace_scale").id == "GRACE_SCALE"]
++check("env_cfg：flat_orientation_l2 / base_pitch_backward / feet_roll / joint_deviation_hip_roll 都傳 grace_scale=GRACE_SCALE",
++      len(_gs_ok) == 4, _gs_ok)
++_func = next(kw.value for kw in _terms["joint_deviation_hip_roll"].keywords if kw.arg == "func")
++check("env_cfg：joint_deviation_hip_roll 用 clock.joint_deviation_l1_grace", ast.unparse(_func) == "clock.joint_deviation_l1_grace",
++      ast.unparse(_func))
++_gs_assign = next(n.value for n in _tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "GRACE_SCALE")
++check("env_cfg：GRACE_SCALE = _env_pos(\"KID_GRACE_SCALE\", 0.2)", ast.unparse(_gs_assign) == "_env_pos('KID_GRACE_SCALE', 0.2)",
++      ast.unparse(_gs_assign))
++
+ print("== tools/hold_metrics.py（preview_hold 的量測）==")
+ hm = load("kidt_hold_metrics", f"{PKG}/tools/hold_metrics.py")
+ import itertools

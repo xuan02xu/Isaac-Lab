@@ -90,6 +90,8 @@ from kid_sim_sender import SimSender  # noqa: E402
 def make_cfg():
     """照命令列參數組 env 設定：預設是「受控實驗」（平地、關掉所有隨機化），--random 才保留隨機化。"""
     cfg = parse_env_cfg(TASK, num_envs=args.num_envs)
+    # 用手推斜（mdp/hand_hold.py）一律關掉：這支程式檢查的是環境 / 部署本身，不要有外力干擾
+    cfg.events.hand_hold = None
     if not args.random:
         # 每台機器人條件一樣：馬達增益、質量、摩擦、出生關節角、出生位置都固定
         cfg.events.actuator_gains = None

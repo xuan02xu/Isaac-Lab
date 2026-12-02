@@ -4,6 +4,8 @@ posture.py —— 機身姿態的 reward
 ===============================
 
 base_pitch_backward_l2：只罰「後仰」，不罰前傾。
+flat_orientation_l2   ：內建的同名函式 + 被手扶著時不罰（2026-10-29，mdp/hand_hold.py）。
+兩項都在剛被推過時乘 grace_scale（2026-11-02，KID_GRACE_SCALE，gait_clock.posture_scale）。
 BaseHeightLow         ：機身比站姿低超過 tolerance 的部分取平方（只罰蹲太低）。
 
 為什麼不用內建的 flat_orientation_l2：它罰 (重力在機身 xy 的分量)²，前傾後仰一樣罰，而且很弱 ——
@@ -20,19 +22,20 @@ import torch
 from isaaclab.managers import SceneEntityCfg
 
 from .. import contract as C
-from .gait_clock import BaseHeightOverStanceFoot
+from .gait_clock import BaseHeightOverStanceFoot, posture_scale
 
 if TYPE_CHECKING:
     from isaaclab.assets import Articulation
     from isaaclab.envs import ManagerBasedRLEnv
 
-__all__ = ["base_pitch_backward_l2", "BaseHeightLow"]
+__all__ = ["base_pitch_backward_l2", "flat_orientation_l2", "BaseHeightLow"]
 
 
 def base_pitch_backward_l2(
     env: ManagerBasedRLEnv,
     max_back: float = 0.0,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    grace_scale: float = 1.0,
 ) -> torch.Tensor:
     """機身後仰角超過 max_back 的部分，取平方（權重給負值）。
 
@@ -46,7 +49,21 @@ def base_pitch_backward_l2(
     # 重力（單位向量）在機身座標的「前方」分量；乘 FORWARD_SIGN 讓前方是 −Y 的機器人也適用
     g_fwd = asset.data.projected_gravity_b[:, C.FORWARD_AXIS] * C.FORWARD_SIGN
     back = torch.asin((-g_fwd).clamp(-1.0, 1.0))                  # clamp 防浮點誤差讓 asin 超出定義域
-    return torch.square((back - max_back).clamp(min=0.0))         # 只留「比門檻更後仰」的部分
+    pen = torch.square((back - max_back).clamp(min=0.0))          # 只留「比門檻更後仰」的部分
+    # 被手往後推著 / 剛放手（mdp/hand_hold.py）→ 不罰：後仰是手造成的，罰了只會教它跟手對抗
+    # 剛被推過（push_robot）→ ×grace_scale：跨步時機身會晃，照罰會壓住跨步
+    return pen * posture_scale(env, grace_scale)
+
+
+def flat_orientation_l2(
+    env: ManagerBasedRLEnv,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    grace_scale: float = 1.0,
+) -> torch.Tensor:
+    """= Isaac Lab 內建的 flat_orientation_l2（重力在機身 xy 的分量²），但被手扶著 / 剛放手時不罰、剛被推過乘 grace_scale。"""
+    asset: Articulation = env.scene[asset_cfg.name]
+    pen = torch.sum(torch.square(asset.data.projected_gravity_b[:, :2]), dim=1)
+    return pen * posture_scale(env, grace_scale)
 
 
 class BaseHeightLow(BaseHeightOverStanceFoot):

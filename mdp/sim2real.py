@@ -30,7 +30,6 @@ import torch
 from isaaclab.envs.mdp.actions.actions_cfg import JointPositionActionCfg
 from isaaclab.envs.mdp.actions.joint_actions import JointPositionAction
 from isaaclab.managers import ManagerTermBase, SceneEntityCfg
-from isaaclab.sensors import Imu
 from isaaclab.utils import configclass
 from isaaclab.utils.math import quat_apply_inverse, quat_from_euler_xyz
 
@@ -139,8 +138,6 @@ _INNER = {
     "joint_pos": joint_pos_rel_offset,
     "joint_vel": _joint_vel_rel,
 }
-# 這兩個 inner 要讀 IMU 感測器（scene 裡的 ImuCfg），不能讀 robot（base_link）
-_IMU_INNERS = ("imu_ang_vel", "imu_gravity")
 
 
 # =============================================================================
@@ -163,18 +160,6 @@ class DelayedObs(ManagerTermBase):
         name = cfg.params["inner"]
         if name not in _INNER:
             raise ValueError(f"[DelayedObs] inner 只能是 {sorted(_INNER)}，收到 {name!r}")
-        # IMU 類的 inner：asset_cfg 一定要指到 IMU 感測器。
-        #   沒帶的話 __call__ 的預設是 SceneEntityCfg("robot") → imu_gravity 會默默讀到 base_link 的
-        #   projected_gravity_b（ArticulationData 也有這個屬性，不會報錯）→ 建環境時就擋下來。
-        if name in _IMU_INNERS:
-            ac = cfg.params.get("asset_cfg")
-            src = env.scene[ac.name] if ac is not None and ac.name in env.scene.keys() else None
-            if not isinstance(src, Imu):
-                raise ValueError(
-                    f"[DelayedObs] inner={name!r} 要讀 IMU 感測器：params 要帶 asset_cfg=SceneEntityCfg(\"imu\")，"
-                    f"而且 scene 裡要有 ImuCfg。現在 asset_cfg={getattr(ac, 'name', None)!r}，"
-                    f"指到的是 {type(src).__name__}"
-                )
         lo, hi = cfg.params.get("delay_ms", (0.0, 0.0))
         if not 0.0 <= lo <= hi:
             raise ValueError(f"[DelayedObs] delay_ms 要 0 ≤ 最小 ≤ 最大，收到 {(lo, hi)}")

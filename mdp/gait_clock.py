@@ -66,7 +66,13 @@ __all__ = [
     "feet_swing_height_curve_rel",
     "feet_distance_signed",
     "swing_joint_deviation",
+    "joint_deviation_l1_grace",
     "recently_pushed",
+    "being_held",
+    "hold_recovering",
+    "posture_free",
+    "push_grace",
+    "posture_scale",
     "stand_still",
     "stand_feet_air",
     "stand_joint_vel_l2",
@@ -140,9 +146,61 @@ def recently_pushed(env: ManagerBasedRLEnv) -> torch.Tensor:
     return (since >= 0) & (since < st.grace_steps) & (since <= env.episode_length_buf)
 
 
+def _hold_mask(env: ManagerBasedRLEnv, name: str) -> torch.Tensor:
+    """讀 mdp/hand_hold.py 寫在 env._kid_hold 的狀態（active / recovering）。沒開「手」= 全 False。"""
+    st = getattr(env, "_kid_hold", None)
+    if st is None:
+        n = env.episode_length_buf.shape[0]
+        return torch.zeros(n, dtype=torch.bool, device=env.episode_length_buf.device)
+    return getattr(st, name)
+
+
+def being_held(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """正在被手推著 / 扶著 / 慢慢收手（mdp/hand_hold.py）。shape (N,) bool。"""
+    return _hold_mask(env, "active")
+
+
+def hold_recovering(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """手放開後 grace 時間內（mdp/hand_hold.py 的 grace_s）。shape (N,) bool。"""
+    return _hold_mask(env, "recovering")
+
+
+def posture_free(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """姿態懲罰（機身傾斜、腳掌 roll / pitch）要不要「暫停」：被扶著，或剛放手 grace 內。(N,) bool
+
+    傾斜是手造成的 → 這段時間罰姿態，只會教 policy 跟手對抗。
+    """
+    return being_held(env) | hold_recovering(env)
+
+
+def push_grace(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """剛被推過（recently_pushed）或剛被手放開（hold_recovering）的 grace 內。(N,) bool（2026-11-02）
+
+    這段時間要讓 policy 可以抬腳、跨一步站穩 → 會阻止跨步的 reward 暫停或降權：
+        gait_contact / foot_pitch_ref 給滿分、gait_swing_height / swing_hip_roll ×0、
+        flat_orientation_l2 / base_pitch_backward / feet_roll / joint_deviation_hip_roll ×grace_scale（KID_GRACE_SCALE）
+    以前只有 stand_* 會暫停，其他照算 → 抬腳就被罰，MuJoCo 往前推 0.4 m/s 完全不跨步、直接倒。
+    """
+    return recently_pushed(env) | hold_recovering(env)
+
+
+def posture_scale(env: ManagerBasedRLEnv, grace_scale: float) -> torch.Tensor:
+    """姿態懲罰（機身傾斜、腳掌 roll）的倍率。(N,) float
+
+    被手扶著 / 剛放手（posture_free）= 0（跟以前一樣）、剛被推過 = grace_scale、其他 = 1。
+    剛放手同時也在 push_grace 裡，posture_free 優先 → 還是 0。
+    """
+    one = torch.ones_like(env.episode_length_buf, dtype=torch.float)
+    scale = torch.where(push_grace(env), torch.full_like(one, grace_scale), one)
+    return scale * (~posture_free(env)).float()
+
+
 def _stand_penalty_on(env: ManagerBasedRLEnv, vel_thresh: float, ang_thresh: float) -> torch.Tensor:
-    """站立懲罰要不要算：站立模式、而且不是剛被推過（被推時可以大動作、跨步保持平衡）。(N,) float"""
-    return (is_standing(env, vel_thresh, ang_thresh) & ~recently_pushed(env)).float()
+    """站立懲罰要不要算：站立模式、而且不是剛被推過 / 剛被手放開（這段時間可以大動作、跨步保持平衡）。(N,) float
+
+    被手「扶著的時候」站立懲罰照算（使用者要的是：維持站姿、整台斜過去）；放手後 grace 內才暫停。
+    """
+    return (is_standing(env, vel_thresh, ang_thresh) & ~recently_pushed(env) & ~hold_recovering(env)).float()
 
 
 def _steps_per_period(env: ManagerBasedRLEnv, period: float) -> int:
@@ -226,10 +284,12 @@ def feet_contact_schedule(
 
     = unitree_rl_gym 的 _reward_contact：res += ~(contact ^ is_stance)
     ⚠️ sensor_cfg 的 body 順序必須是 [左, 右]（用 FEET_BODY_NAMES + preserve_order=True）。
+    被推 / 剛放手的 grace 內（push_grace）給滿分：站立模式時鐘凍結在雙腳支撐，照算的話跨一步就扣分。
     """
     in_contact = _in_contact(env, sensor_cfg)                                  # (N, 2) 實際有沒有著地
     is_stance = leg_phase(env, period, offset) < stance_ratio                  # (N, 2) 時鐘說該不該著地
-    return (~(in_contact ^ is_stance)).float().sum(dim=1)                      # XOR = 不一致，取反 = 一致
+    r = (~(in_contact ^ is_stance)).float().sum(dim=1)                         # XOR = 不一致，取反 = 一致
+    return torch.where(push_grace(env), torch.full_like(r, float(in_contact.shape[1])), r)
 
 
 def feet_swing_height_rel(
@@ -303,6 +363,7 @@ def feet_swing_height_curve_rel(
     腳部 [左, 右] 順序必須跟 leg_phase() 一致。
     仍用另一隻腳的 link 原點當高度零點，沿用舊 Reward 的量法，不改 USD 座標定義。
     擺動腳採時鐘遮罩，不能以『故意不離地』避開這項懲罰；支撐腳不計分。
+    被推 / 剛放手的 grace 內（push_grace）不罰：站立模式目標高度是 0，跨一步抬腳就會被罰。
     """
     _ = sensor_cfg  # 保留對既有 params 的介面，這項 reward 不以接觸力決定遮罩。
     phase = leg_phase(env, period, offset)                                # (N, 2)
@@ -311,7 +372,8 @@ def feet_swing_height_curve_rel(
     asset: Articulation = env.scene[asset_cfg.name]
     z = asset.data.body_pos_w[:, asset_cfg.body_ids, 2]                  # (N, 2)
     relative_height = z - z.flip(dims=[1])                               # 相對另一隻腳
-    return (torch.square(relative_height - target) * swing).sum(dim=1)   # (N,)
+    err = (torch.square(relative_height - target) * swing).sum(dim=1)    # (N,)
+    return err * (~push_grace(env)).float()
 
 
 def feet_distance_signed(
@@ -353,6 +415,7 @@ def swing_joint_deviation(
     跟 joint_deviation_hip_roll 的差別：那一項整個步態週期都罰；
     支撐腳需要 roll 把重心移到腳上（罰太重會站不穩），擺動腳不需要 → 這一項只罰擺動腳。
     有側移指令（|橫向| ≥ lat_cmd_thresh m/s）時整項不罰：側移本來就要靠擺動腳的 roll 把腳往旁邊放。
+    被推 / 剛放手的 grace 內（push_grace）也不罰：被往側邊推時要靠擺動腳的 roll 往旁邊跨。
 
     asset_cfg 的關節、sensor_cfg 的腳，順序都必須是 [左, 右]（preserve_order=True）。
     """
@@ -361,7 +424,25 @@ def swing_joint_deviation(
     dev = (asset.data.joint_pos[:, ids] - asset.data.default_joint_pos[:, ids]).abs()   # (N, 2) [左, 右]
     swing = (~_in_contact(env, sensor_cfg)).float()                                     # (N, 2) 離地 = 1
     lat = env.command_manager.get_command("base_velocity")[:, left_axis].abs()          # 側移指令的大小
-    return (dev * swing).sum(dim=1) * (lat < lat_cmd_thresh).float()                    # 有側移指令就整項 = 0
+    pen = (dev * swing).sum(dim=1) * (lat < lat_cmd_thresh).float()                     # 有側移指令就整項 = 0
+    return pen * (~push_grace(env)).float()
+
+
+def joint_deviation_l1_grace(
+    env: ManagerBasedRLEnv,
+    asset_cfg: SceneEntityCfg,
+    grace_scale: float = 1.0,
+) -> torch.Tensor:
+    """= Isaac Lab 內建的 joint_deviation_l1（關節偏離預設角的 L1），被推 / 剛放手的 grace 內乘 grace_scale。
+
+    給 joint_deviation_hip_roll 用（2026-11-02）：被往側邊推時要張開髖 roll 跨步，整項照罰會壓住跨步。
+    grace_scale = 1 → 跟內建的完全一樣。
+    """
+    asset: Articulation = env.scene[asset_cfg.name]
+    angle = asset.data.joint_pos[:, asset_cfg.joint_ids] - asset.data.default_joint_pos[:, asset_cfg.joint_ids]
+    pen = torch.sum(torch.abs(angle), dim=1)                                            # 內建版本的式子
+    one = torch.ones_like(pen)
+    return pen * torch.where(push_grace(env), torch.full_like(one, grace_scale), one)
 
 
 def stand_still(
@@ -390,9 +471,11 @@ def stand_feet_air(
 
     2026-10-09 model_3098：指令全 0 時兩腳輪流抬起 6~9 mm 原地踏步（每隻腳約一半時間離地）。
     stand_still 罰的是關節偏離站姿，抬 6 mm 的偏離很小、幾乎扣不到 → 這一項直接抓「腳離地」。
+
+    被手扶著的時候（being_held）也不算：往左右推斜時，另一隻腳整個離地是手造成的，不是原地踏步。
     """
     in_air = (~_in_contact(env, sensor_cfg)).float().sum(dim=1)                # 0、1 或 2 隻腳離地
-    return in_air * _stand_penalty_on(env, vel_thresh, ang_thresh)
+    return in_air * _stand_penalty_on(env, vel_thresh, ang_thresh) * (~being_held(env)).float()
 
 
 def stand_joint_vel_l2(

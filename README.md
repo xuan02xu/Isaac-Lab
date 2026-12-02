@@ -17,6 +17,7 @@ kid/
 │   ├── foot_orientation.py 腳掌姿態 reward：roll 水平、pitch 照人類步態滾動、不點地、不跳
 │   ├── posture.py         機身姿態 reward：只罰後仰、只罰蹲太低
 │   ├── motion_command.py  速度指令：每台抽一種動作模式（前進/後退/平移/轉彎/原地轉/混合）
+│   ├── hand_hold.py       虛擬的手：站立時照時間表用指定的力推、扶、放手（2026-10-29 / 10-30）
 │   └── symmetry.py        左右鏡射規則
 └── tools/
     ├── test_offline.py    離線單元測試（只需要 torch / tensordict / pyyaml）
@@ -79,6 +80,7 @@ python $KID/tools/check_resume.py logs/rsl_rl/kid2026/<run 資料夾>     # 先�
 | 推力：`KID_PUSH=0.3`（預設 0） | 站姿 Q_STAND（含 STANCE_ROLL 站腳寬） |
 | 推力間隔 `KID_PUSH_INTERVAL=3,6`（預設 5 s）、被推後暫停站立懲罰 `KID_PUSH_GRACE_S=1`（0 = 不暫停）、站立比例 `KID_STAND_RATIO=0.2` | |
 | 原地踏步模式的權重 `KID_MARCH=0.1`（0 = 不練；看結果用 `PLAY_MARCH=1`，鍵盤模式按 M） | |
+| 用手推：`env_cfg.py` 的 `HOLD_SCHEDULE`（時間表 + 力）、`KID_HOLD=0`（關）、`KID_HOLD_FORCE_SCALE`、`KID_HOLD_GRACE_S`（見下面） | |
 | 地形：`KID_TERRAIN=mixed`（預設 flat = 純平地） | 步態週期與時鐘參數 |
 | 指令範圍、episode 長度 | |
 | 觀測雜訊大小 | 座標系定義 |
@@ -158,3 +160,95 @@ python3 $KID/tools/plot_gait.py logs/kid_gait.csv --out logs/gait_plots
 
 會輸出 `pitch_vs_target.png`、`foot_trajectory.png`、`left_leg_joints.png`、`right_leg_joints.png`。
 **腳的 world_z / 相對另一隻腳高度不是實際腳尖離地間隙，角度變化時還需考慮腳掌碰撞幾何。**
+
+## 新增：用手推、扶著（2026-10-29；10-30 改成「時間表 + 力」，`mdp/hand_hold.py`）
+
+模擬「人用手貼著軀幹推（前、後、左、右或斜的），推到機器人斜過去（往前推 → 腳跟離地），扶著幾秒，再放手」。
+機器人要學會：被扶著時不倒、維持站姿；放手後腳跟落回地面、站回來。
+
+**不改觀測、不改動作 → contract 沒變**：可以從零訓練，也可以拿舊的 `.pt` `--resume` 接著練。
+policy 從 IMU 和關節的 5 幀歷史自己感覺「被推了」，實機部署程式不用改。
+
+### 時間表
+
+訓練用 `env_cfg.py` 的 `HOLD_SCHEDULE`，預覽用 `tools/preview_hold.py` 的 `SCHEDULE`，欄位一樣。每一行 = 一次「推 → 扶 → 放手」。
+扶法有兩種，每一行選一種：
+
+**① 扶在某個角度（`hold_deg`，預設）**：推到軀幹斜 `hold_deg` 度就停住，手自動調整力氣維持在那個角度。
+
+```python
+dict(t=3.0, dir="front", hold_deg=6.0, max_N=30.0, push_s=0.5, hold_s=3.0, drop=1.0, release_s=0.5)
+```
+
+- 「斜幾度」= 軀幹從開始推的那一刻起，往推的方向多斜了幾度（跟預覽印的「斜°」同一個量法）
+- 手用 PID 出力：差 1° 多出 7 N、差 1° 每秒再多加 7 N（只在扶的時候累加）、每秒往前倒 1° 少出 0.5 N；夾在 [0, `max_N`]
+- 推的時候目標角度 `push_s` 秒內從 0 加到 `hold_deg`；慢慢收手時 `release_s` 秒內降回 0
+- 機器人自己倒過頭 → 手的力變 0（只能推不能拉），要靠它自己救回來
+- ⚠️ 超過「臨界角」（重心超過腳尖）一定會倒。簡化模型估約 8~12°，實際用預覽的 `HOLD_DEG_PER_ENV` 找
+
+**② 固定力（`hold_N`）**：不管機器人斜到哪，一直用這個力推。
+
+```python
+dict(t=3.0, dir="front", push_N=12.0, push_s=0.5, hold_N=6.0, hold_s=3.0, drop=1.0, release_s=0.5)
+```
+
+| 欄位 | 意思 |
+|---|---|
+| `t` | episode 第幾秒開始推 |
+| `dir` | 方向：`front` / `back` / `left` / `right` / 角度（度，從正前方逆時針）/ 清單（隨機挑）/ `"any"`（360° 隨機） |
+| `hold_deg` | ① 推到斜幾度就停住 [度] |
+| `max_N` | ① 手最多出多大力 [N]（預設 30） |
+| `push_N` | ② 推的力 [N]：`push_s` 秒內從 0 線性加到這麼大 |
+| `hold_N` | ② 扶的力 [N]：推完之後一直維持 |
+| `push_s` | 推多久 [s] |
+| `hold_s` | 扶多久 [s] |
+| `drop` | 直接放手（力瞬間變 0）的機率；1 = 一定直接放、0 = 一定慢慢收 |
+| `release_s` | 慢慢收手花幾秒 |
+
+數字寫成 `(最小, 最大)` = 每台機器人、每個 episode 各自在範圍內抽（訓練用）；寫單一數字 = 固定（預覽用）。
+
+- 只在站立模式推（要先站穩 1 秒、上一次放手的 grace 也結束）。到了時間條件不成立 → 等；等到下一行的時間也到了 → 這一行跳過
+- 推到一半指令變成走路 → 直接放手
+- 方向在開始推的那一刻決定（相對機器人當時的朝向）；力加在軀幹 WaistLink 上，只有水平方向
+
+訓練預設的表：第 2.5~4、9~11、15~16 秒各推一次，方向 360° 隨機，推到斜 2~7° 停住、扶 1~4 秒、一半直接放手。
+
+### 獎勵怎麼配合
+
+| 時段 | 姿態懲罰（機身傾斜、後仰、腳掌 roll、腳掌 pitch 參考） | 站立懲罰（stand_still / stand_joint_vel / stand_action / asym） | stand_feet_air |
+|---|---|---|---|
+| 推、扶、收手中 | 暫停（傾斜是手造成的） | **照算**（要維持站姿，整台斜過去關節不用動） | 暫停（左右推時另一隻腳會離地） |
+| 放手後 `KID_HOLD_GRACE_S` 秒 | 暫停 | 暫停（可以大動作、跨一步站回來） | 暫停 |
+| 其他時間 | 照算 | 照算 | 照算 |
+
+### 環境變數（都可以在接續訓練時改）
+
+| 環境變數 | 預設 | 意思 |
+|---|---|---|
+| `KID_HOLD` | `1` | `0` = 關掉整個手 |
+| `KID_HOLD_FORCE_SCALE` | `1.0` | 時間表裡的力乘上這個倍率（固定力的行乘 `push_N` / `hold_N`；扶在角度的行乘上限 `max_N`） |
+| `KID_HOLD_GRACE_S` | `1.0` | 放手後暫停懲罰幾秒 |
+
+只有站立模式會被推 → 想多練這個就加大站立比例：`KID_STAND_RATIO=0.5`。
+
+### 預覽（不用先訓練）
+
+```bash
+./isaaclab.sh -p source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/kid/tools/preview_hold.py
+```
+
+改檔案最上面的 `SCHEDULE`、`DIRECTIONS`（一台一個方向）、`FORCE_SCALE`（每台的力倍率）、
+`HOLD_DEG_PER_ENV`（每台不同的目標角度）、`CHECKPOINT`（None = 動作全 0）。
+找「推到幾度會倒」：`DIRECTIONS` 全寫 `"front"`、`HOLD_DEG_PER_ENV = [4, 6, 8, 10]`。
+
+### 看訓練結果
+
+```bash
+# 推到斜 6° 停住、扶 3 秒、直接放手
+PLAY_SPEED=0 PLAY_HOLD=1 PLAY_HOLD_DIR=front PLAY_HOLD_DEG=6 PLAY_HOLD_S=3 PLAY_HOLD_DROP=1 \
+    ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/play.py --task Isaac-Velocity-KID2026-Play-v0
+# 改成固定力：設 PLAY_HOLD_N（和 PLAY_HOLD_PUSH_N）
+PLAY_SPEED=0 PLAY_HOLD=1 PLAY_HOLD_DIR=front PLAY_HOLD_PUSH_N=12 PLAY_HOLD_N=6 ./isaaclab.sh -p ...
+```
+
+第 3、11、19、27 秒各推一次。沒設 `PLAY_HOLD` = Play 不推；要 `PLAY_SPEED=0`（站立模式）才會推。

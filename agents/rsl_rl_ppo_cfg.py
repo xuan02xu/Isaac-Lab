@@ -30,7 +30,7 @@ from ..mdp.symmetry import compute_symmetric_states
 @configclass
 class KIDPPORunnerCfg(RslRlOnPolicyRunnerCfg):
     num_steps_per_env = 24          # 每個 iteration 每台機器人收 24 步（0.48 s）
-    max_iterations = 10000
+    max_iterations = 501
     save_interval = 100             # 每 100 次存一個 model_XXXX.pt
     # ⚠️ --resume 只會在 logs/rsl_rl/<experiment_name>/ 底下找 .pt → 接續訓練時不要改這個名字
     experiment_name = "kid2026"
@@ -58,7 +58,7 @@ class KIDPPORunnerCfg(RslRlOnPolicyRunnerCfg):
         # 2026-10-12：0.005 → 0.002。從 model_4096 接續 500 次，mean_std 從 0.40 一路漲到 0.59
         #   （每個關節每步 ±0.15 rad 的亂數，馬達又硬 → 訓練時站立被抖得很厲害），同時 reward 下降。
         #   接續訓練時 σ 從 .pt 讀回來，調小 entropy 讓它慢慢降下來。
-        entropy_coef=0.002,
+        entropy_coef=0.004,
         num_learning_epochs=5,              # 每批收集到的資料重複訓練 5 輪
         num_mini_batches=4,                 # 每輪切成 4 個 mini-batch
         learning_rate=1.0e-3,               # 起始學習率（adaptive 會自動調）
