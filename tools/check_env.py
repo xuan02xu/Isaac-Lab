@@ -189,14 +189,15 @@ def main():
     col = {name: j for j, name in enumerate(act.joint_names)}                  # 關節名稱 → actuator 內的欄位
     leg_names = [robot.joint_names[j] for j in legs.joint_ids]
     d_nom = act.cfg.damping
-    print(f"  名義阻尼 D = {d_nom}、dt = {base.physics_dt}；D·dt/J 用 J = 0.01（armature）估，> 約 2 就會不穩定")
+    j_arm = act.cfg.armature                                                    # 用 armature 當 J 估（偏保守，沒算連桿慣量）
+    print(f"  名義阻尼 D = {d_nom}、dt = {base.physics_dt}；D·dt/J 用 J = {j_arm}（armature）估，> 約 2 就會不穩定")
     for i in range(n):
         top = torch.argsort(jv_late[i], descending=True)[:3].tolist()
         items = []
         for j in top:
             name = leg_names[j]
             d = act.damping[i, col[name]].item()
-            items.append(f"{name} |qd|={jv_late[i, j].item():.3f} D×{d / d_nom:.2f} (D·dt/J={d * base.physics_dt / 0.01:.2f})")
+            items.append(f"{name} |qd|={jv_late[i, j].item():.3f} D×{d / d_nom:.2f} (D·dt/J={d * base.physics_dt / j_arm:.2f})")
         print(f"  env {i}: " + " | ".join(items))
 
     print("\n================ [3] 摔倒 / 重置紀錄 ================")

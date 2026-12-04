@@ -94,7 +94,7 @@ INIT_BASE_HEIGHT = (
 #   Mode 3 只受 PWM Limit 限制（Current Limit 暫存器只在電流模式 0、5 有用），實機上限還是堵轉力矩 → 實機不用另外設定。
 #   顯式 PD 的穩定條件 D·dt/J < 2：D = 3.36、J = 0.01 時 dt = 0.005 → 1.68，隨機化 ×1.5 就會抖 →
 #    env_cfg 把 sim.dt 改成 0.0025（decimation 8，policy 仍是 50 Hz）。
-#   實機 P gain 一改（driver 的 /set_position_gain），K 要照 P × 0.0658 跟著改。
+#   實機 P gain 一改（driver 的 /set_position_gain），K 要照 P × 0.0658 跟著改（舊堵轉 11.42 的係數；實測值見下面，係數 0.0841）。
 # armature 0.01 = 轉子慣量 × 減速比²，估計值（USD 沒有這個欄位），精確值要做系統辨識。
 #   這些都是規格書推出來的，不是量測值 —— 只有腿部 12 軸的 K / D 訓練時會被隨機化（env_cfg 的 actuator_gains）；
 #   armature 和腰、手、頭的增益都沒有隨機化。
@@ -102,8 +102,19 @@ INIT_BASE_HEIGHT = (
 #           effort_limit      = 力矩上限 [N·m]（最後再夾一次）
 #           velocity_limit    = 無載轉速 [rad/s]（曲線在這個轉速降到 0）
 #           stiffness / damping = K [N·m/rad] / D [N·m·s/rad]；armature = 轉子反射慣量 [kg·m²]
-LEG_MOTOR = dict(saturation_effort=11.42, effort_limit=8.0, velocity_limit=3.403,
-                 stiffness=52.6, damping=3.36, armature=0.01)
+#
+# ── 2026-12-04 改用實測值（系統辨識；上面的推導是舊的規格書值，留著當參考）──
+#   舊值：K=52.6、D=3.36、堵轉 11.42、effort 8.0、無載 3.403、armature 0.01、沒有關節摩擦
+#   friction = 關節靜摩擦力矩 [N·m]（Isaac Sim 5.0 以後是力矩，4.5 是無單位係數）
+#   實測電壓 16.5 V（4S 鋰電池剛充飽；官方規格上限 14.8 V）。堵轉 14.6 跟官方 12～14.8 V 線性外推到 16.5 V 的 14.3 只差 2%
+#   effort_limit = 堵轉 × 70% = 10.2：電池放電到標稱 14.8 V 時堵轉只剩約 13.1、到 13.2 V 剩約 11.7，留餘裕
+#   電壓下降時 K 跟電壓成正比（13.2 V ≈ ×0.8 = actuator_gains 隨機化下限），D = 堵轉/無載 兩者都正比電壓 → 不變
+#   velocity_limit 5.94 rad/s 比官方外推值（16.5 V ≈ 4.32）大 37%，量法待確認
+#   K = 實機 P 800 用實測堵轉力矩換算：800/128 × 4096/2π ÷ 885 × 14.6055 = 67.2409 → K/P = 0.0841
+#   實機 P gain 改了，K 要照 P × 0.0841 跟著改
+#   只套用在 XM540（腿 + 腰）；手、頭是 XM430，型號不同，仍用 ARM_MOTOR
+LEG_MOTOR = dict(saturation_effort=14.6055, effort_limit=10.2, velocity_limit=5.9421,
+                 stiffness=67.2409, damping=2.52724, armature=0.0355284, friction=0.163873)
 # 手、頭（XM430-W350）：不給 policy 控制，只要能把姿勢撐住。
 #   P = 800 照同樣換算 K ≈ 20，剛好就是這個值；D 用舊值 1.6（反電動勢換算是 0.83），沒有重新調
 ARM_MOTOR = dict(saturation_effort=4.35, effort_limit=3.0, velocity_limit=5.226,

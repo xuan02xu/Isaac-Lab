@@ -36,7 +36,34 @@ ANKLES = ["LankleJoint", "RankleJoint", "Lsoles_of_feetJoint", "Rsoles_of_feetJo
 HIP_KNEE = HIP_YAW + HIP_ROLL + ["LthightJoint", "RthightJoint", "LcalvesJoint", "RcalvesJoint"]
 
 
-PUSH_VEL = float(os.environ.get("KID_PUSH", 0.0))
+# =============================================================================
+# 訓練階段：改這個數字就好（0 = 不分階段，站、走、手推全部混在一起 = 舊行為）
+# =============================================================================
+STAGE = 1
+#   1 站立        ：全部站立、不推
+#   2 推力站立    ：全部站立、用手推扶 + 瞬間推 0.2 m/s
+#   3 走路        ：站立 0.2（保留，免得忘記怎麼站）、用手推照開（只在站立時觸發，免得忘記第 2 階段）、不瞬間推
+#   4 推力走路    ：同 3，再加瞬間推 0.3 m/s（走路時也會被推）
+# 每個階段的值寫在下面 STAGES；終端機另外設同名環境變數（例如 KID_PUSH=0.1）的話，以環境變數為準。
+# 4 個階段都不改觀測 / 動作 → 同一個 .pt 可以一路 --resume 下去。獎勵不用分階段改：站立類懲罰、步態時鐘本來就依
+# standing_mode 自動切換。
+STAGES = {
+    1: dict(KID_STAND_RATIO=1.0, KID_HOLD="0", KID_PUSH=0.0, KID_MARCH=0.0),
+    2: dict(KID_STAND_RATIO=1.0, KID_HOLD="1", KID_PUSH=0.2, KID_MARCH=0.0),
+    3: dict(KID_STAND_RATIO=0.2, KID_HOLD="1", KID_PUSH=0.0, KID_MARCH=0.10),
+    4: dict(KID_STAND_RATIO=0.2, KID_HOLD="1", KID_PUSH=0.3, KID_MARCH=0.10),
+}
+if STAGE not in (0, *STAGES):
+    raise ValueError(f"STAGE 只能是 0 / 1 / 2 / 3 / 4，收到 {STAGE!r}")
+_STAGE = STAGES.get(STAGE, {})
+
+
+def _d(name: str, default):
+    """這個環境變數的預設值：STAGE 1~4 就用階段的值，0 就用原本的預設。"""
+    return _STAGE.get(name, default)
+
+
+PUSH_VEL = float(os.environ.get("KID_PUSH", _d("KID_PUSH", 0.0)))
 
 _delay = [float(x) for x in os.environ.get("KID_DELAY_MS", "20,40").split(",")]
 if len(_delay) == 1:
@@ -72,8 +99,8 @@ PUSH_GRACE_S = _env_pos("KID_PUSH_GRACE_S", 1.0)
 GRACE_SCALE = _env_pos("KID_GRACE_SCALE", 0.2)
 if GRACE_SCALE > 1.0:
     raise ValueError(f"KID_GRACE_SCALE 要在 0~1 之間，收到 {GRACE_SCALE}")
-STAND_RATIO = _env_pos("KID_STAND_RATIO", 0.2)
-MARCH_PROB = _env_pos("KID_MARCH", 0.10)
+STAND_RATIO = _env_pos("KID_STAND_RATIO", _d("KID_STAND_RATIO", 0.2))
+MARCH_PROB = _env_pos("KID_MARCH", _d("KID_MARCH", 0.10))
 if STAND_RATIO > 1.0:
     raise ValueError(f"KID_STAND_RATIO 要在 0~1 之間，收到 {STAND_RATIO}")
 
@@ -85,7 +112,7 @@ HOLD_SCHEDULE = [
     dict(t=(15.0, 16.0), dir="any", hold_deg=(2.0, 10.0), max_N=30.0, push_s=(0.3, 0.8), hold_s=(1.0, 3.0),
          drop=0.5, release_s=(0.3, 0.8)),
 ]
-HOLD_ON = os.environ.get("KID_HOLD", "1") not in ("", "0")
+HOLD_ON = os.environ.get("KID_HOLD", _d("KID_HOLD", "1")) not in ("", "0")
 HOLD_FORCE_SCALE = _env_pos("KID_HOLD_FORCE_SCALE", 1.0)
 HOLD_GRACE_S = _env_pos("KID_HOLD_GRACE_S", 1.0)
 
@@ -289,6 +316,21 @@ class RewardsCfg:
     )
 
 
+# 用手推的 event。放在 EventCfg 外面：STAGE 1 / KID_HOLD=0 訓練時關掉，Play 用 PLAY_HOLD 還是能拿來開
+HAND_HOLD_TERM = EventTerm(
+    func=hold.HandHold,
+    mode="interval",
+    interval_range_s=(0.0, 0.0),
+    params={
+        "asset_cfg": SceneEntityCfg("robot", body_names=TORSO_BODY_NAME),
+        "schedule": HOLD_SCHEDULE,
+        "force_scale": HOLD_FORCE_SCALE,
+        "grace_s": HOLD_GRACE_S,
+        "min_stand_s": 1.0,
+    },
+)
+
+
 @configclass
 class EventCfg:
     physics_material = EventTerm(
@@ -358,18 +400,7 @@ class EventCfg:
         params={"velocity_range": {"x": (-PUSH_VEL, PUSH_VEL), "y": (-PUSH_VEL, PUSH_VEL)}, "grace_s": PUSH_GRACE_S},
     )
 
-    hand_hold = EventTerm(
-        func=hold.HandHold,
-        mode="interval",
-        interval_range_s=(0.0, 0.0),
-        params={
-            "asset_cfg": SceneEntityCfg("robot", body_names=TORSO_BODY_NAME),
-            "schedule": HOLD_SCHEDULE,
-            "force_scale": HOLD_FORCE_SCALE,
-            "grace_s": HOLD_GRACE_S,
-            "min_stand_s": 1.0,
-        },
-    ) if HOLD_ON else None
+    hand_hold = HAND_HOLD_TERM.copy() if HOLD_ON else None
 
 
 @configclass
@@ -399,6 +430,7 @@ class KIDEnvCfg(LocomotionVelocityRoughEnvCfg):
     curriculum: CurriculumCfg = CurriculumCfg()
 
     kid_contract: dict = C.as_dict()
+    kid_stage: int = STAGE          # 會跟著存進 logs/.../params/env.yaml，事後查得到這個 run 是哪個階段
 
     def __post_init__(self):
         super().__post_init__()
@@ -421,6 +453,8 @@ class KIDEnvCfg(LocomotionVelocityRoughEnvCfg):
         print(f"[KIDEnvCfg] sim2real：觀測延遲 {OBS_DELAY_MS[0]:g}~{OBS_DELAY_MS[1]:g} ms（KID_OBS_DELAY_MS）、"
               f"IMU 安裝角 ±{IMU_TILT_DEG:g}°（KID_IMU_TILT_DEG）、陀螺儀零偏 ±{GYRO_BIAS:g} rad/s（KID_GYRO_BIAS）、"
               f"關節零點 ±{JOINT_OFFSET_DEG:g}°（KID_JOINT_OFFSET_DEG）、重心 ±{COM_CM:g} cm（KID_COM_CM）")
+        print(f"[KIDEnvCfg] 訓練階段 STAGE = {STAGE}（env_cfg.py）"
+              + (f"：{_STAGE}（同名環境變數優先）" if STAGE else "：不分階段（舊行為）"))
         print(f"[KIDEnvCfg] 推力 ±{PUSH_VEL:g} m/s（KID_PUSH）、每 {PUSH_INTERVAL_S[0]:g}~{PUSH_INTERVAL_S[1]:g} s"
               f"（KID_PUSH_INTERVAL）、被推後 {PUSH_GRACE_S:g} s 不算站立懲罰（KID_PUSH_GRACE_S）、"
               f"站立比例 {STAND_RATIO:g}（KID_STAND_RATIO）")
@@ -496,8 +530,8 @@ class KIDEnvCfg_PLAY(KIDEnvCfg):
         if os.environ.get("PLAY_HOLD", "0") in ("", "0"):
             self.events.hand_hold = None
         else:
-            if self.events.hand_hold is None:
-                raise ValueError("PLAY_HOLD 需要 hand_hold 這個 event：不要同時設 KID_HOLD=0")
+            if self.events.hand_hold is None:                  # 訓練設定關掉了（STAGE 1 或 KID_HOLD=0）→ Play 自己開
+                self.events.hand_hold = HAND_HOLD_TERM.copy()
             row = dict(
                 dir=os.environ.get("PLAY_HOLD_DIR", "front"),
                 push_s=0.5,

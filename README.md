@@ -28,44 +28,150 @@ kid/
 
 殘差走路（Walkinggait + IK + 步態表）的程式已經全部移除。原始程式在最初的 `kid.zip` 裡。
 
-## 安裝
+## 訓練步驟
 
-1. 把整個 `kid/` 放到
-   `IsaacLab/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/kid/`
-2. `kid2026.usd` 要跟 `configuration/` 資料夾放在一起：
-   ```bash
-   export KID_USD_PATH=/你的路徑/kid2026.usd
-   ```
-
-## 使用流程
+以下指令都在 `~/IsaacLab` 根目錄執行。先設定一個變數，後面會用到：
 
 ```bash
 cd ~/IsaacLab
 KID=source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/kid
-
-# 0. 離線測試（不需要 Isaac Sim）
-python $KID/tools/test_offline.py $KID ~/IsaacLab
-
-# 1. 第一次訓練前：檢查維度、站姿、雙腳距離正負號、重力方向、鏡射
-./isaaclab.sh -p $KID/tools/check_env.py --headless
-
-# 2. 從零開始訓練
-./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-Velocity-KID2026-v0 --headless
-
-# 3. 看結果
-PLAY_SPEED=0.3            ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/play.py --task Isaac-Velocity-KID2026-Play-v0
-PLAY_SPEED=0 PLAY_YAW=0.5 ./isaaclab.sh -p ...   # 原地左轉
-PLAY_SPEED=0              ./isaaclab.sh -p ...   # 站立
-PLAY_PUSH=0.3             ./isaaclab.sh -p ...   # 評估抗推
-
-# 4. 接續訓練（同一個 .pt 繼續）
-python $KID/tools/check_resume.py logs/rsl_rl/kid2026/<run 資料夾>     # 先確認相容
-./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-Velocity-KID2026-v0 --headless \
-    --resume --load_run <run 資料夾> --checkpoint model_XXXX.pt
 ```
 
-接續訓練會從 `.pt` 記錄的 iteration 繼續數，`--max_iterations` 是「再多訓練幾次」。
-每次接續都會開一個新的 run 資料夾，下一次接續就指定新的那個。
+### 步驟 0：準備
+
+1. 把整個 `kid/` 放到 `IsaacLab/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/kid/`
+   （`import isaaclab_tasks` 時會自動註冊 `Isaac-Velocity-KID2026-v0` 和 `Isaac-Velocity-KID2026-Play-v0`）
+2. 指定機器人 USD（要跟它的 `configuration/` 資料夾放在一起）。
+   預設路徑寫在 `robot_cfg.py` 的 `KID_USD_PATH`（`/home/xu/Downloads/kidurdf/USD/kid.usd`），換位置就設環境變數：
+   ```bash
+   export KID_USD_PATH=/你的路徑/kid.usd
+   ```
+
+### 步驟 1：離線測試（不開模擬畫面）
+
+```bash
+./isaaclab.sh -p $KID/tools/test_offline.py $KID ~/IsaacLab
+```
+
+- 成功：最後一行 `總計失敗：0`
+- 要用 `./isaaclab.sh -p` 跑；系統的 `python3` 沒有 `tensordict`，會直接報 `ModuleNotFoundError`
+
+### 步驟 2：第一次訓練前檢查環境（需要 Isaac Sim）
+
+```bash
+./isaaclab.sh -p $KID/tools/check_env.py --headless
+```
+
+檢查觀測/動作維度、站姿、雙腳橫向距離正負號、重力方向、左右鏡射。
+有改 `robot_cfg.py`、`contract.py`、USD 之後也要再跑一次。
+
+### 步驟 3：從零開始訓練
+
+```bash
+./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-Velocity-KID2026-v0 --headless
+```
+
+| 預設值 | 在哪裡改 |
+|---|---|
+| 4096 台機器人同時訓練 | 加 `--num_envs 2048`（顯示卡記憶體不夠時） |
+| 訓練 501 個 iteration | 加 `--max_iterations 3000` |
+| 每 100 個 iteration 存一次 `model_XXXX.pt` | `agents/rsl_rl_ppo_cfg.py` 的 `save_interval` |
+| 存在 `logs/rsl_rl/kid2026/<日期_時間>/` | 加 `--run_name 名字` 會接在資料夾名稱後面 |
+
+要調訓練條件（延遲、推力、地形、站立比例、用手推……）就在指令前面加環境變數，例如：
+
+```bash
+KID_PUSH=0.3 KID_STAND_RATIO=0.5 KID_TERRAIN=mixed \
+    ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-Velocity-KID2026-v0 --headless --max_iterations 3000
+```
+
+所有環境變數見下面「接續訓練時，什麼可以改、什麼不能改」和「用手推、扶著」。
+
+### 步驟 3b：分階段訓練（`env_cfg.py` 的 `STAGE`）
+
+打開 `env_cfg.py`，改最上面的 `STAGE = 1` 這個數字，訓練指令不用加任何東西：
+
+| `STAGE` | 站立比例 | 用手推扶 | 瞬間推 | 原地踏步 |
+|---|---|---|---|---|
+| 0 不分階段（舊行為） | 0.2 | 開 | 0 | 0.1 |
+| 1 站立 | 1.0（全部站） | 關 | 0 | 0 |
+| 2 推力站立 | 1.0 | 開 | 0.2 m/s | 0 |
+| 3 走路 | 0.2 | 開（只在站立時推） | 0 | 0.1 |
+| 4 推力走路 | 0.2 | 開 | 0.3 m/s（走路時也推） | 0.1 |
+
+- 每個階段的值在 `env_cfg.py` 的 `STAGES` 表裡改
+- 第 3、4 階段保留 20% 站立、手推也開著，是為了不要忘記前面學會的東西
+- 獎勵不用分階段改：站立類懲罰、步態時鐘本來就依「現在是站立還是走路」自動切換
+- 4 個階段觀測 / 動作都一樣 → 下一階段用上一階段的 `.pt` `--resume` 接著練
+- 階段會存進 `logs/.../params/env.yaml` 的 `kid_stage`，事後查得到；啟動時也會印 `[KIDEnvCfg] 訓練階段 STAGE = ...`
+- Play 不受 `STAGE` 影響（`PLAY_HOLD=1` 在任何階段都能用）
+
+```bash
+# 第 1 階段：STAGE = 1，從零開始
+./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-Velocity-KID2026-v0 --headless
+
+# 第 2 階段：把 STAGE 改成 2，接上一階段的 run（資料夾名稱看 logs/rsl_rl/kid2026/）
+python3 $KID/tools/check_resume.py logs/rsl_rl/kid2026/<上一階段的 run>
+./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-Velocity-KID2026-v0 --headless \
+    --resume --load_run <上一階段的 run> --checkpoint model_XXXX.pt
+# 第 3、4 階段同上
+```
+
+每個階段練多久沒有固定值：看 tensorboard 的 `Train/mean_episode_length` 接近上限、`Train/mean_reward` 平了，再改 `STAGE` 進下一階段。
+
+### 步驟 4：看訓練曲線
+
+另開一個 terminal：
+
+```bash
+tensorboard --logdir ~/IsaacLab/logs/rsl_rl/kid2026
+```
+
+瀏覽器開 `http://localhost:6006`，主要看 `Train/mean_reward`、`Train/mean_episode_length`（越接近 episode 上限越少跌倒）和各項 `Episode_Reward/*`。
+
+### 步驟 5：看結果並匯出 ONNX
+
+```bash
+PLAY_SPEED=0.3 ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/play.py --task Isaac-Velocity-KID2026-Play-v0 \
+    --load_run <run 資料夾> --checkpoint model_XXXX.pt
+```
+
+- 不加 `--load_run` / `--checkpoint` = 用最新的 run、最新的 `.pt`
+- 指令用環境變數固定：
+
+| 範例 | 動作 |
+|---|---|
+| `PLAY_SPEED=0.3` | 往前走 0.3 m/s（預設） |
+| `PLAY_SIDE=0.1` | 側移 |
+| `PLAY_SPEED=0 PLAY_YAW=0.5` | 原地左轉 |
+| `PLAY_SPEED=0` | 站立 |
+| `PLAY_PUSH=0.3` | 評估抗推 |
+| `PLAY_MARCH=1` | 原地踏步 |
+| `PLAY_SPEED=0 PLAY_HOLD=1 ...` | 用手推、扶著（見下面「看訓練結果」） |
+
+- play.py 開始時會自動匯出到 `logs/rsl_rl/kid2026/<run 資料夾>/exported/policy.onnx`（和 `policy.pt`），實機部署用這個 `policy.onnx`
+
+### 步驟 6：接續訓練（同一個 .pt 繼續練）
+
+```bash
+# 1. 先確認現在的程式跟這個 run 相容（一般 python3 就能跑）
+python3 $KID/tools/check_resume.py logs/rsl_rl/kid2026/<run 資料夾>
+
+# 2. 相容才接續
+./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-Velocity-KID2026-v0 --headless \
+    --resume --load_run <run 資料夾> --checkpoint model_XXXX.pt --max_iterations 1000
+```
+
+- `check_resume.py` exit code：0 = 相容、1 = 不相容或無法確認
+- iteration 會從 `.pt` 記錄的數字繼續數，`--max_iterations` 是「再多練幾次」
+- 每次接續都會開一個新的 run 資料夾，下一次接續就指定新的那個
+- `experiment_name`（`kid2026`）不能改，`--resume` 只在 `logs/rsl_rl/kid2026/` 底下找
+
+### 常見問題
+
+- **`./isaaclab.sh` 一跑就結束、只印一行 `'ansi+tabs': unknown terminal type`**：在非互動 shell（腳本、nohup、ssh 指令）裡跑時前面加 `TERM=xterm`
+- **訓練/play 跑完程式不會自己結束**：Isaac Sim 關閉時常卡住。log 已經印出最後一個 iteration、`.pt` 也存好了就直接 Ctrl+C
+- **背景訓練**：`TERM=xterm nohup ./isaaclab.sh -p ... > train.log 2>&1 &`，再用 `tail -f train.log` 看
 
 ## 接續訓練時，什麼可以改、什麼不能改
 
