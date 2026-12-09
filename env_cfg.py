@@ -39,7 +39,7 @@ HIP_KNEE = HIP_YAW + HIP_ROLL + ["LthightJoint", "RthightJoint", "LcalvesJoint",
 # =============================================================================
 # 訓練階段：改這個數字就好（0 = 不分階段，站、走、手推全部混在一起 = 舊行為）
 # =============================================================================
-STAGE = 3
+STAGE = 4
 #   1 站立        ：全部站立、不推
 #   2 推力站立    ：全部站立、用手推扶 + 瞬間推 0.2 m/s
 #   3 走路        ：站立 0.2（保留，免得忘記怎麼站）、用手推照開（只在站立時觸發，免得忘記第 2 階段）、不瞬間推
@@ -65,7 +65,8 @@ def _d(name: str, default):
 
 PUSH_VEL = float(os.environ.get("KID_PUSH", _d("KID_PUSH", 0.0)))
 
-_delay = [float(x) for x in os.environ.get("KID_DELAY_MS", "20,40").split(",")]
+# 2026-12-09：實機量測控制延遲約 6~9 ms（walking→driver 0.9 + 等迴圈 5.3 + 寫入 0.2），原本 20,40 沒涵蓋 → 下限改 5
+_delay = [float(x) for x in os.environ.get("KID_DELAY_MS", "5,40").split(",")]
 if len(_delay) == 1:
     _delay *= 2
 if len(_delay) != 2 or not 0.0 <= _delay[0] <= _delay[1]:
@@ -91,8 +92,12 @@ def _env_pos(name: str, default: float) -> float:
 OBS_DELAY_MS = _env_range("KID_OBS_DELAY_MS", "0,20")
 IMU_TILT_DEG = _env_pos("KID_IMU_TILT_DEG", 2.0)
 GYRO_BIAS = _env_pos("KID_GYRO_BIAS", 0.03)
-JOINT_OFFSET_DEG = _env_pos("KID_JOINT_OFFSET_DEG", 1.0)
+JOINT_OFFSET_DEG = _env_pos("KID_JOINT_OFFSET_DEG", 2.0)
 COM_CM = _env_pos("KID_COM_CM", 1.5)
+# 腿部關節靜摩擦的倍率（乘在 robot_cfg.py LEG_MOTOR 的 friction=0.1669 N·m 上；每台、每顆關節各抽一次）。
+# 2026-12-09：BAM m3~m6 的摩擦會隨出力變大（m5 出力 5 N·m 時約多 1 N·m），PhysX 只能設常數 → 用隨機化涵蓋。
+# 0.8~3.0 → 約 0.13~0.50 N·m。設成 1 = 不隨機化。
+JOINT_FRICTION_SCALE = _env_range("KID_JOINT_FRICTION_SCALE", "0.8,3.0")
 
 PUSH_INTERVAL_S = _env_range("KID_PUSH_INTERVAL", "5")
 PUSH_GRACE_S = _env_pos("KID_PUSH_GRACE_S", 1.0)
@@ -373,6 +378,21 @@ class EventCfg:
         },
     )
 
+    # 關節摩擦隨機化（startup：建環境時每台、每顆腿部關節抽一次）。用 scale：
+    #   operation="abs" 的話，Isaac Lab 會用同一個範圍另外抽動摩擦和「黏滯摩擦」，黏滯摩擦會多出 0.1~0.5 N·m·s/rad → 不用。
+    #   scale 時：靜摩擦、動摩擦（PhysX 實測預設都 = 0.1669）各自乘一個倍率，動摩擦再夾到 ≤ 靜摩擦；
+    #   黏滯摩擦預設 0，乘完還是 0（黏滯摩擦已經併在 damping 裡）。2026-12-09 實測 8 台：靜 0.143~0.494、動 0.136~0.485、黏滯 0。
+    joint_friction = EventTerm(
+        func=mdp.randomize_joint_parameters,
+        mode="startup",
+        params={
+            "asset_cfg": LEGS,
+            "friction_distribution_params": JOINT_FRICTION_SCALE,
+            "operation": "scale",
+            "distribution": "uniform",
+        },
+    ) if JOINT_FRICTION_SCALE != (1.0, 1.0) else None
+
     reset_base = EventTerm(
         func=mdp.reset_root_state_uniform,
         mode="reset",
@@ -452,7 +472,8 @@ class KIDEnvCfg(LocomotionVelocityRoughEnvCfg):
               f"{legs.max_delay * self.sim.dt * 1000:.1f} ms（{legs.min_delay} ~ {legs.max_delay} 個物理步；KID_DELAY_MS）")
         print(f"[KIDEnvCfg] sim2real：觀測延遲 {OBS_DELAY_MS[0]:g}~{OBS_DELAY_MS[1]:g} ms（KID_OBS_DELAY_MS）、"
               f"IMU 安裝角 ±{IMU_TILT_DEG:g}°（KID_IMU_TILT_DEG）、陀螺儀零偏 ±{GYRO_BIAS:g} rad/s（KID_GYRO_BIAS）、"
-              f"關節零點 ±{JOINT_OFFSET_DEG:g}°（KID_JOINT_OFFSET_DEG）、重心 ±{COM_CM:g} cm（KID_COM_CM）")
+              f"關節零點 ±{JOINT_OFFSET_DEG:g}°（KID_JOINT_OFFSET_DEG）、重心 ±{COM_CM:g} cm（KID_COM_CM）、"
+              f"腿部關節靜摩擦 ×{JOINT_FRICTION_SCALE[0]:g}~{JOINT_FRICTION_SCALE[1]:g}（KID_JOINT_FRICTION_SCALE）")
         print(f"[KIDEnvCfg] 訓練階段 STAGE = {STAGE}（env_cfg.py）"
               + (f"：{_STAGE}（同名環境變數優先）" if STAGE else "：不分階段（舊行為）"))
         print(f"[KIDEnvCfg] 推力 ±{PUSH_VEL:g} m/s（KID_PUSH）、每 {PUSH_INTERVAL_S[0]:g}~{PUSH_INTERVAL_S[1]:g} s"

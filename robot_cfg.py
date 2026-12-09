@@ -121,7 +121,7 @@ INIT_BASE_HEIGHT = (
 #   K = 800/128 × 4096/2π ÷ 885 × 15.8262 = 72.861 → K/P = 0.0911（取代上面的 0.0841）
 #   effort_limit 維持 10.2（約堵轉的 64%，比 70% 更保守）
 LEG_MOTOR = dict(saturation_effort=15.8262, effort_limit=10.2, velocity_limit=5.89008,
-                 stiffness=72.861, damping=2.74712, armature=0.0355354, friction=0.166887)
+                 stiffness=72.861, damping=2.74712, armature=0.0355354, friction=0.166887, dynamic_friction=0.166887)
 # 手、頭（XM430-W350）：不給 policy 控制，只要能把姿勢撐住。
 #   P = 800 照同樣換算 K ≈ 20，剛好就是這個值；D 用舊值 1.6（反電動勢換算是 0.83），沒有重新調
 ARM_MOTOR = dict(saturation_effort=4.35, effort_limit=3.0, velocity_limit=5.226,

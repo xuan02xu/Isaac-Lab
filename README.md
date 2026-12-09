@@ -205,10 +205,11 @@ python3 $KID/tools/check_resume.py logs/rsl_rl/kid2026/<run 資料夾>
 |---|---|
 | reward 權重（env_cfg.py 的 RewardsCfg） | 觀測的項目、順序、歷史長度 |
 | 隨機化範圍（EventCfg） | 動作的關節、順序、scale |
-| 控制延遲：`KID_DELAY_MS=20,40`（預設 20~40 ms；`0` = 不延遲） | |
+| 控制延遲：`KID_DELAY_MS=5,40`（預設 5~40 ms，實機量到約 6~9 ms；`0` = 不延遲） | |
 | 觀測延遲：`KID_OBS_DELAY_MS=0,20`（預設 0~20 ms） | |
 | IMU 安裝角 `KID_IMU_TILT_DEG=2`、陀螺儀零偏 `KID_GYRO_BIAS=0.03`（rad/s） | |
-| 關節零點偏移 `KID_JOINT_OFFSET_DEG=1`、機身重心 `KID_COM_CM=1.5`（設成 0 = 關掉；見 mdp/sim2real.py） | |
+| 關節零點偏移 `KID_JOINT_OFFSET_DEG=2`、機身重心 `KID_COM_CM=1.5`（設成 0 = 關掉；見 mdp/sim2real.py） | |
+| 腿部關節靜摩擦倍率 `KID_JOINT_FRICTION_SCALE=0.8,3.0`（× 0.1669 N·m ≈ 0.13~0.50；`1` = 關掉） | |
 | 推力：`KID_PUSH=0.3`（預設 0） | 站姿 Q_STAND（含 STANCE_ROLL 站腳寬） |
 | 推力間隔 `KID_PUSH_INTERVAL=3,6`（預設 5 s）、被推後暫停站立懲罰 `KID_PUSH_GRACE_S=1`（0 = 不暫停）、站立比例 `KID_STAND_RATIO=0.2` | |
 | 原地踏步模式的權重 `KID_MARCH=0.1`（0 = 不練；看結果用 `PLAY_MARCH=1`，鍵盤模式按 M） | |
@@ -447,3 +448,80 @@ iter 502  Mean symmetry loss: 0.0018   Mean action std: 0.40
 完整的 STAGE 3 重練還沒跑，所以還不知道跛腳有沒有修好。跑完後的驗收標準：
 - 訓練中 `Loss/symmetry` 一直 < 0.05；`Policy/mean_std` 不要在 100 次內掉到 0.1 以下；`track_lin_vel_xy_exp` > 0.8（上次 0.57）
 - 前進 0.3 m/s：每個關節的右/左幅度比在 0.8～1.25；16 台裡沒有一台 10 秒內 yaw 偏超過 ±30°
+
+**後續（同日）**：已經重練。TensorBoard 數字（第一個 iteration 的 episode 統計是空的，不列）：
+
+| run | 階段 | 接續自 | σ（+125 → 最後） | `Loss/symmetry` 最後 | `track_lin_vel_xy_exp` 最後 | `track_ang_vel_z_exp` 最後 |
+|---|---|---|---|---|---|---|
+| `2026-12-09_14-07-52` | STAGE 3 | `12-55-53/model_500` | 0.33 → 0.10 | 0.0001 | 0.83 | 0.76 |
+| `2026-12-09_14-46-21` | STAGE 4 | `14-07-52/model_1000` | 0.33 → 0.12 | 0.0001 | 0.80 | 0.71 |
+
+訓練指標都過了驗收標準；**實際步態（左右幅度比、yaw 偏移）還沒用 limp_check 量**。
+
+## 變更紀錄：2026-12-09 下午（延遲、零點偏移、關節摩擦隨機化）
+
+### 起因
+
+**實機延遲量測**（driver 的 LATENCY 面板，平均 / 最大 ms）：
+
+| 段落 | 平均 | 最大 |
+|---|---|---|
+| walking → driver 指令 | 0.92 | 2.02 |
+| driver 等控制迴圈 | 5.27 | 6.42 |
+| 電腦 → 馬達寫入 | 0.09～0.22 | 0.75 |
+| 馬達 → 電腦讀取（3 條 bus） | 1.42～5.11 | 5.30 |
+| 每圈 USB + 發布 | 11.60 | 13.52 |
+
+- 控制延遲（policy 下指令 → 馬達收到）≈ 6～9 ms；觀測延遲（讀到 → walking node 收到）≈ 5～14 ms。
+- 「網頁 ↔ driver」單程那兩行是兩台電腦時鐘不一致造成的（785 / −759 ms），不能用；網頁也不在控制迴圈裡。
+- **舊的控制延遲 20～40 ms 沒涵蓋實機的 6～9 ms**（實機比訓練下限還低，是範圍外，不是「比較保守」）。
+
+**馬達摩擦**：BAM 的 `params/xm540_w270/m1.json` 對照 Isaac Lab 現況：
+
+| BAM 參數 | 值 | Isaac Lab |
+|---|---|---|
+| `friction_base` | 0.1669 N·m | 已經是 `friction`；PhysX 實測動摩擦也 = 0.1669（不用另外加 `dynamic_friction`） |
+| `friction_viscous` | 0.0602 | 已經併進 `damping`（2.74712 = kt²/R 2.6869 + 0.0602）；**不要再設 `viscous_friction`** |
+| `armature` | 0.03554 | 已經在用 |
+| `q_offset` | −0.42° | 在關節零點偏移隨機化範圍內 |
+| `command_delay` | 0.94 ms | 在控制延遲範圍內 |
+
+m2～m6 多的 Stribeck、負載相關摩擦，PhysX 的關節摩擦只能設常數，放不進去（要自己寫 actuator，沒做）。
+負載相關那項不小（m5：馬達出 5 N·m 時摩擦約多 1 N·m，這是用參數算的、沒實測）→ 先用隨機化涵蓋。
+
+### 改了什麼
+
+| 檔案 | 改動 | 之前 |
+|---|---|---|
+| `env_cfg.py` | `KID_DELAY_MS` 預設 `5,40`（2～16 個物理步） | `20,40`（8～16 步） |
+| `env_cfg.py` | `KID_JOINT_OFFSET_DEG` 預設 2（使用者改的） | 1 |
+| `env_cfg.py` | 新增 `JOINT_FRICTION_SCALE`（`KID_JOINT_FRICTION_SCALE`，預設 `0.8,3.0`）和 `EventCfg.joint_friction`：`randomize_joint_parameters`、startup、只套腿部 12 軸、`operation="scale"` | 摩擦固定 0.1669，沒有隨機化 |
+| `env_cfg.py` | 啟動 log 多印「腿部關節靜摩擦 ×0.8~3」 | — |
+
+- 用 `scale` 不用 `abs`：`abs` 時 Isaac Lab 會用同一個範圍另外抽「黏滯摩擦」，等於阻尼多 0.1～0.5。
+- 0.8～3.0 → 約 0.13～0.50 N·m。下限涵蓋 m2～m6 的基本摩擦（0.144～0.157）；上限是估的，沒有實測依據。
+- 腰（也用 `LEG_MOTOR`）、手、頭的摩擦沒有隨機化。觀測延遲維持 0～20 ms。
+
+### 驗證
+
+8 台、headless，建環境後讀 PhysX `get_dof_friction_properties()`：
+
+| | 腿部靜摩擦 | 腿部動摩擦 | 黏滯 |
+|---|---|---|---|
+| `KID_JOINT_FRICTION_SCALE=1` | 全部 0.16689 | 全部 0.16689 | 0 |
+| 預設 `0.8,3.0` | 0.143～0.494（平均 0.305） | 0.136～0.485 | 0 |
+
+每台、每顆關節的值都不同（例：env0 = `0.358, 0.148, 0.439, …`）；腰維持 0.1669、手和頭 0；跑 5 步沒有錯誤。
+log 印出：`控制延遲 = 5.0 ~ 40.0 ms（2 ~ 16 個物理步）`、`關節零點 ±2°`、`腿部關節靜摩擦 ×0.8~3`。
+
+### 還沒驗證
+
+- 新設定還沒訓練。`2026-12-09_14-46-21/model_1500.pt` 是用舊設定練的（`env.yaml`：`min_delay 8`、`max_delay 16`、`joint_offset_deg 1.0`、沒有摩擦隨機化）。
+  建議 STAGE 4 從它接續：
+  ```
+  TERM=xterm ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-Velocity-KID2026-v0 --headless --resume --load_run 2026-12-09_14-46-21 --checkpoint model_1500.pt
+  ```
+  對照 model_1500：`track_lin_vel_xy_exp` 0.80、timeout 比例 0.94。摩擦最高 0.5 N·m，稍微降是合理的；降到 0.6 以下要檢查。
+- 摩擦上限 3.0 倍、m3～m6 的負載相關摩擦有沒有比 m1 準：要用 BAM 比較 m1～m6 的預測誤差（`study.db` 只有一個 study，分不出是哪個模型）。
+- walking node 自己的計算時間、IMU 路徑、馬達韌體響應時間：實機 LATENCY 面板沒量到。
+
