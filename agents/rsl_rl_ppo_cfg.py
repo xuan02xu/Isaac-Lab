@@ -36,6 +36,10 @@ class KIDPPORunnerCfg(RslRlOnPolicyRunnerCfg):
     experiment_name = "kid2026"
     # 觀測群組對應：actor 用 env 的 "policy" 群組，critic 用 env 的 "critic" 群組（env_cfg.py 的 ObservationsCfg）
     obs_groups = {"policy": ["policy"], "critic": ["critic"]}
+    # 接續訓練（--resume）時，σ 低於這個值的維度拉回這個值（train.py 的 [KID] 區塊處理；None = 照 .pt 原值）。
+    # 2026-12-09：STAGE 1 站立練完 σ 崩到 0.023，直接接 STAGE 3 走路 → 沒有探索、學成左右不對稱的跛腳步態。
+    # σ 本來就 ≥ 0.4 的維度不受影響，所以留著不會干擾之後正常的接續訓練。
+    resume_noise_std_floor = 0.4
 
     # ── 網路（接續訓練時不能改）───────────────────────────────────────
     policy = RslRlPpoActorCriticCfg(
@@ -71,7 +75,11 @@ class KIDPPORunnerCfg(RslRlOnPolicyRunnerCfg):
         # 只有 MLP 能開（rsl_rl 的對稱擴增不支援 LSTM）。規則見 mdp/symmetry.py。
         symmetry_cfg=RslRlSymmetryCfg(
             use_data_augmentation=True,     # 開：每筆資料多一筆鏡射版
-            use_mirror_loss=False,          # 不另外加「鏡射一致性」損失（資料擴增就夠了）
+            # 鏡射一致性損失 MSE(actor(鏡射 obs), 鏡射(actor(obs)))。只靠資料擴增不夠：policy 一旦不對稱，
+            # 鏡射樣本的 PPO ratio 會被 clip 掉、梯度 = 0（2026-12-09 STAGE 3 跛腳：symmetry loss 漲到 0.31）。
+            # coeff 預設是 0.0 → 只開 use_mirror_loss 不設 coeff 等於沒開。
+            use_mirror_loss=True,
+            mirror_loss_coeff=1.0,
             data_augmentation_func=compute_symmetric_states,   # 鏡射規則（mdp/symmetry.py）
         ),
     )

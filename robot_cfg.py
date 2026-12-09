@@ -113,8 +113,15 @@ INIT_BASE_HEIGHT = (
 #   K = 實機 P 800 用實測堵轉力矩換算：800/128 × 4096/2π ÷ 885 × 14.6055 = 67.2409 → K/P = 0.0841
 #   實機 P gain 改了，K 要照 P × 0.0841 跟著改
 #   只套用在 XM540（腿 + 腰）；手、頭是 XM430，型號不同，仍用 ARM_MOTOR
-LEG_MOTOR = dict(saturation_effort=14.6055, effort_limit=10.2, velocity_limit=5.9421,
-                 stiffness=67.2409, damping=2.52724, armature=0.0355284, friction=0.163873)
+#
+# ── 2026-12-09 重新辨識（bam-main 的 params/xm540_w270/m1.json，to_isaaclab.py 換算，P=800、16.5 V）──
+#   12/4 的值只用 1 組負載（16 筆）擬合、arm-mass 也填錯；這次用 7 組負載 / 2 種臂長共 112 筆重擬合
+#   12/4 舊值：K=67.2409、D=2.52724、堵轉 14.6055、無載 5.9421、armature 0.0355284、friction 0.163873
+#   新 K/D 是舊值 ×1.084 / ×1.087，在 actuator_gains 隨機化範圍（K ×0.8～1.2、D ×0.5～1.5）內
+#   K = 800/128 × 4096/2π ÷ 885 × 15.8262 = 72.861 → K/P = 0.0911（取代上面的 0.0841）
+#   effort_limit 維持 10.2（約堵轉的 64%，比 70% 更保守）
+LEG_MOTOR = dict(saturation_effort=15.8262, effort_limit=10.2, velocity_limit=5.89008,
+                 stiffness=72.861, damping=2.74712, armature=0.0355354, friction=0.166887)
 # 手、頭（XM430-W350）：不給 policy 控制，只要能把姿勢撐住。
 #   P = 800 照同樣換算 K ≈ 20，剛好就是這個值；D 用舊值 1.6（反電動勢換算是 0.83），沒有重新調
 ARM_MOTOR = dict(saturation_effort=4.35, effort_limit=3.0, velocity_limit=5.226,

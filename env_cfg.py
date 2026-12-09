@@ -39,7 +39,7 @@ HIP_KNEE = HIP_YAW + HIP_ROLL + ["LthightJoint", "RthightJoint", "LcalvesJoint",
 # =============================================================================
 # 訓練階段：改這個數字就好（0 = 不分階段，站、走、手推全部混在一起 = 舊行為）
 # =============================================================================
-STAGE = 1
+STAGE = 3
 #   1 站立        ：全部站立、不推
 #   2 推力站立    ：全部站立、用手推扶 + 瞬間推 0.2 m/s
 #   3 走路        ：站立 0.2（保留，免得忘記怎麼站）、用手推照開（只在站立時觸發，免得忘記第 2 階段）、不瞬間推
@@ -507,6 +507,7 @@ class KIDEnvCfg_PLAY(KIDEnvCfg):
         self.scene.num_envs = 16
         self.scene.env_spacing = 1.5
         self.episode_length_s = 40.0
+        self.sim.render_interval = self.decimation * 2   # 畫面 25 fps（每 2 個 policy step 畫一次），GUI 才跟得上即時；不影響物理
         if self.scene.terrain.terrain_generator is not None:
             self.scene.terrain.terrain_generator.num_rows = 5
             self.scene.terrain.terrain_generator.num_cols = 5

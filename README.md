@@ -119,6 +119,13 @@ python3 $KID/tools/check_resume.py logs/rsl_rl/kid2026/<上一階段的 run>
 
 每個階段練多久沒有固定值：看 tensorboard 的 `Train/mean_episode_length` 接近上限、`Train/mean_reward` 平了，再改 `STAGE` 進下一階段。
 
+- **換階段接續時 σ 會被拉回 0.4**：STAGE 1 只練站立，練完 σ 會掉到約 0.02（站著不動本來就不需要雜訊）。
+  直接拿去練走路幾乎沒有探索，會學成左右不對稱的跛腳步態。所以 `--resume` 時，σ 低於
+  `resume_noise_std_floor`（`agents/rsl_rl_ppo_cfg.py`，預設 0.4）的維度會被拉回 0.4。
+  啟動時會印 `[KID] resume_noise_std_floor = 0.4：σ 平均 X → Y`
+- **同一階段內接著練、不想動 σ**：把 `resume_noise_std_floor` 改成 `None`
+- **STAGE 1 的 model 給它速度指令會往前倒**：它從沒看過非 0 指令。看站立結果要用 `PLAY_SPEED=0`
+
 ### 步驟 4：看訓練曲線
 
 另開一個 terminal：
@@ -128,6 +135,13 @@ tensorboard --logdir ~/IsaacLab/logs/rsl_rl/kid2026
 ```
 
 瀏覽器開 `http://localhost:6006`，主要看 `Train/mean_reward`、`Train/mean_episode_length`（越接近 episode 上限越少跌倒）和各項 `Episode_Reward/*`。
+
+另外兩條要盯：
+
+| 曲線 | 正常 | 不正常 → 代表什麼 |
+|---|---|---|
+| `Policy/mean_std`（σ） | 走路階段慢慢降、停在 0.1~0.5 | 幾百次內掉到 0.0x → 停止探索（站立階段例外，本來就會很小） |
+| `Loss/symmetry` | 維持 < 0.05 | 一路往上漲 → policy 左右不對稱（跛腳、一直往同一邊轉） |
 
 ### 步驟 5：看結果並匯出 ONNX
 
@@ -151,6 +165,17 @@ PLAY_SPEED=0.3 ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/play.py --
 
 - play.py 開始時會自動匯出到 `logs/rsl_rl/kid2026/<run 資料夾>/exported/policy.onnx`（和 `policy.pt`），實機部署用這個 `policy.onnx`
 
+**畫面要跟現實時間一樣快**：預設（GPU、16 台）每 1 秒模擬要 2~4 秒，畫面是慢動作。改用 CPU 物理、1 台：
+
+```bash
+./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/play.py --task Isaac-Velocity-KID2026-Play-v0 \
+    --device cpu --num_envs 1 --real-time
+```
+
+- 看 `[KID計時]` 相鄰兩行「真實時間」的差：≈ 1.00 s 就是同速（2026-12-09 實測約 1.19 s，還差一點）
+- 印出來的「真實/模擬」是從頭累計的比值，開頭暖機會把它灌大，不要只看這個數字
+- CPU 和 GPU 的 PhysX 結果不完全一樣：要看精確行為（會不會倒、步態細節）用預設的 GPU 慢速跑
+
 ### 步驟 6：接續訓練（同一個 .pt 繼續練）
 
 ```bash
@@ -166,6 +191,7 @@ python3 $KID/tools/check_resume.py logs/rsl_rl/kid2026/<run 資料夾>
 - iteration 會從 `.pt` 記錄的數字繼續數，`--max_iterations` 是「再多練幾次」
 - 每次接續都會開一個新的 run 資料夾，下一次接續就指定新的那個
 - `experiment_name`（`kid2026`）不能改，`--resume` 只在 `logs/rsl_rl/kid2026/` 底下找
+- `.pt` 裡的 σ 低於 `resume_noise_std_floor`（預設 0.4）會被拉回 0.4，見「步驟 3b」
 
 ### 常見問題
 
@@ -191,6 +217,7 @@ python3 $KID/tools/check_resume.py logs/rsl_rl/kid2026/<run 資料夾>
 | 指令範圍、episode 長度 | |
 | 觀測雜訊大小 | 座標系定義 |
 | 學習率、entropy 等 PPO 超參數 | 網路 hidden_dims / activation / normalization |
+| 鏡射損失權重 `mirror_loss_coeff`、接續時的 σ 下限 `resume_noise_std_floor`（agents/rsl_rl_ppo_cfg.py） | |
 | num_envs | experiment_name（`--resume` 只在這個資料夾找） |
 
 改了「不能改」的東西：
@@ -358,3 +385,65 @@ PLAY_SPEED=0 PLAY_HOLD=1 PLAY_HOLD_DIR=front PLAY_HOLD_PUSH_N=12 PLAY_HOLD_N=6 .
 ```
 
 第 3、11、19、27 秒各推一次。沒設 `PLAY_HOLD` = Play 不推；要 `PLAY_SPEED=0`（站立模式）才會推。
+
+## 變更紀錄：2026-12-09（跛腳步態、Play 速度）
+
+### 起因
+
+STAGE 1（站立）練完後接 STAGE 3（走路），走路時左腳有動、右腳幅度很小，還會一直轉圈。
+用 `2026-12-09_13-29-36/model_1000.pt` 實測（GPU、16 台、前進 0.3 m/s、每台 10 秒）：
+
+| 關節 | 左（峰對峰） | 右 | 右/左 |
+|---|---|---|---|
+| hip yaw | 1.7° | 0.8° | 0.49 |
+| hip roll (ass) | 3.1° | 4.7° | 1.54 |
+| ankle | 6.5° | 4.0° | 0.61 |
+
+16 台裡有 3 台 10 秒內右轉了 64°～101°。
+
+**先排除環境的問題**（`tools/check_env.py`）：鏡射 FK 誤差 1e-7 m、零動作站立的觀測跟它的鏡射差 < 0.005、
+雙腳高度差 0。所以機器人模型和 `mdp/symmetry.py` 的鏡射規則都是對的，問題出在 policy 學歪了。
+
+**原因**（看訓練曲線）：
+1. STAGE 1 練完 σ = 0.023，接 STAGE 3 時直接沿用 → 前 100 次幾乎沒有探索，步態在 σ 漲回來之前就定型了
+2. 只開了鏡射「資料擴增」。policy 一旦不對稱，鏡射樣本的 PPO ratio 會超出 clip 範圍、梯度 = 0，
+   所以沒有東西把它拉回對稱 → `Loss/symmetry` 從 0.04 一路漲到 0.31（這點是推論）
+3. `use_mirror_loss=True` 有打開，但 `mirror_loss_coeff` 沒設，rsl_rl 的預設是 0.0 → 等於沒開
+
+### 改了什麼
+
+| 檔案 | 改動 | 之前 |
+|---|---|---|
+| `agents/rsl_rl_ppo_cfg.py` | `mirror_loss_coeff=1.0`：直接懲罰 `MSE(actor(鏡射 obs), 鏡射(actor(obs)))` | 沒設 → 0.0，鏡射損失沒作用 |
+| `agents/rsl_rl_ppo_cfg.py` | 新增 `resume_noise_std_floor = 0.4` | 沒有，`--resume` 完全照 `.pt` 的 σ |
+| `scripts/reinforcement_learning/rsl_rl/train.py` | `runner.load()` 後讀上面的設定，把低於 0.4 的 σ 拉回 0.4，並印出前後值 | 沒有 |
+| `scripts/reinforcement_learning/rsl_rl/play.py` | 跳過 reward 計算（play 用不到；reward 只讀狀態，不影響觀測） | 每步都算 reward |
+| `scripts/reinforcement_learning/rsl_rl/play.py` | 關掉 Kit 的 `/app/runLoops/main/rateLimitEnabled` | 預設開、50 Hz → 每次畫面更新被卡滿 20 ms |
+| `env_cfg.py`（`KIDEnvCfg_PLAY`） | `sim.render_interval = decimation × 2`：畫面 25 fps | 50 fps。只影響畫面，物理和 policy 還是 50 Hz |
+
+訓練用的 `KIDEnvCfg` 沒有改；`STAGE` 是使用者自己切的，不在這次改動內。
+
+### 驗證
+
+**鏡射損失、σ 下限**（從 `2026-12-09_12-55-53/model_500.pt` 接續 3 次，1024 台）：
+
+```
+[KID] resume_noise_std_floor = 0.4：σ 平均 0.0232 → 0.4000
+iter 500  Mean symmetry loss: 0.0311   Mean action std: 0.40
+iter 501  Mean symmetry loss: 0.0028   Mean action std: 0.40
+iter 502  Mean symmetry loss: 0.0018   Mean action std: 0.40
+```
+
+**Play 速度**（每 1 秒模擬要花的真實時間）：
+
+| 設定 | 改之前 | 改之後 |
+|---|---|---|
+| GPU、16 台、GUI | 約 4.2 s | — |
+| CPU、1 台、headless | 約 1.07 s | 0.80 s |
+| CPU、1 台、GUI | 約 2.1 s | 1.19 s |
+
+### 還沒驗證
+
+完整的 STAGE 3 重練還沒跑，所以還不知道跛腳有沒有修好。跑完後的驗收標準：
+- 訓練中 `Loss/symmetry` 一直 < 0.05；`Policy/mean_std` 不要在 100 次內掉到 0.1 以下；`track_lin_vel_xy_exp` > 0.8（上次 0.57）
+- 前進 0.3 m/s：每個關節的右/左幅度比在 0.8～1.25；16 台裡沒有一台 10 秒內 yaw 偏超過 ±30°
