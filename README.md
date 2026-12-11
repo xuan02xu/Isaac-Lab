@@ -97,7 +97,7 @@ KID_PUSH=0.3 KID_STAND_RATIO=0.5 KID_TERRAIN=mixed \
 | 1 站立 | 1.0（全部站） | 關 | 0 | 0 |
 | 2 推力站立 | 1.0 | 開 | 0.2 m/s | 0 |
 | 3 走路 | 0.2 | 開（只在站立時推） | 0 | 0.1 |
-| 4 推力走路 | 0.2 | 開 | 0.3 m/s（走路時也推） | 0.1 |
+| 4 推力走路 | 0.2 | 開 | 0.6 m/s（走路時也推；12-10 前是 0.3） | 0.1 |
 
 - 每個階段的值在 `env_cfg.py` 的 `STAGES` 表裡改
 - 第 3、4 階段保留 20% 站立、手推也開著，是為了不要忘記前面學會的東西
@@ -525,3 +525,92 @@ log 印出：`控制延遲 = 5.0 ~ 40.0 ms（2 ~ 16 個物理步）`、`關節�
 - 摩擦上限 3.0 倍、m3～m6 的負載相關摩擦有沒有比 m1 準：要用 BAM 比較 m1～m6 的預測誤差（`study.db` 只有一個 study，分不出是哪個模型）。
 - walking node 自己的計算時間、IMU 路徑、馬達韌體響應時間：實機 LATENCY 面板沒量到。
 
+
+## 變更紀錄：2026-12-10（走路左右晃）
+
+**起因**：`2026-12-10_14-29-44/model_1700`（STAGE 4、推力 0.6）前進 0.3 m/s 時左右晃。64 台、10 秒實測：
+
+| | model_1500（推力 0.3） | model_1700（推力 0.6） |
+|---|---|---|
+| roll 峰對峰 | 10.0° | 17.2° |
+| roll 角速度 RMS | 0.64 rad/s | 1.07 rad/s |
+| pitch 峰對峰 | 4.2° | 4.6° |
+
+**改了什麼**
+
+| 檔案 | 改動 | 之前 |
+|---|---|---|
+| `env_cfg.py` | `ang_vel_xy_l2` 權重 −0.2 | −0.05 |
+| `env_cfg.py` | `flat_orientation_l2` 權重 −5.0 | −1.0 |
+| `mdp/posture.py` | 新增 `ang_vel_xy_l2`：內建版 × `posture_scale`（剛被推 ×0.2、扶著 / 剛放手 ×0），`env_cfg.py` 改用這個 | Isaac Lab 內建版，被推時照罰 |
+| `env_cfg.py` | STAGE 4 推力 0.6；`mode_probs` 的 backward、lateral 0.15 → 0.2 | 0.3；0.15 |
+
+**驗證**：256 台、1000 步，在 reward 計算的同一時刻比對：新項 = 內建 `ang_vel_xy_l2` × 倍率，最大誤差 9.5e-7；
+倍率 1 / 0.2 / 0 的樣本數 192545 / 31448 / 32007（三種情況都有出現）。
+
+**還沒驗證**：接續訓練後 roll 有沒有降、抗推（0.5 / 0.7 / 0.9 m/s 跌倒率）有沒有變差。
+
+
+## 變更紀錄：2026-12-10（armature、電池電壓隨機化）
+
+**起因**：`actuator_gains` 只隨機 K、D；電池掉電時堵轉力矩、無載轉速也會一起降，但 DCMotor 的轉速-力矩曲線一直停在 16.5 V。
+擺腿的高速區真正限制力矩的是這條曲線：ω = 3 rad/s 時上限 16.5 V 是 7.77 N·m，13.2 V 只剩 4.60。armature 原本固定 0.0355。
+
+**改了什麼**
+
+| 檔案 | 改動 |
+|---|---|
+| `delayed_motor.py` | `DelayedDCMotorCfg` 新增 `voltage_ref`、`voltage_range`；每次 reset 每台抽 V，s = V / voltage_ref（12 軸共用）。K 乘 s（目標角換成 q + s·(q_des − q)）、`_clip_effort` 的堵轉 / 無載轉速乘 s；D、effort_limit 不變。`voltage_range=None` 時跟原版完全相同 |
+| `robot_cfg.py` | `LEG_MOTOR_VOLTAGE = 16.5`，傳給 legs 的 `voltage_ref`；註解更新 |
+| `env_cfg.py` | `KID_BATTERY_V`（預設 `13.2,16.5`）→ `legs.voltage_range`；`KID_ARMATURE_SCALE`（預設 `0.8,1.2`）→ 新 event `joint_armature`（startup、腿部 12 軸、scale）；啟動 log 多一行 |
+
+- 觀測 / 動作沒變 → 可以 `--resume`。
+- K 實際範圍 = `actuator_gains` 的 ×0.8~1.2 再乘電壓 ×0.8~1.0 → ×0.64~1.2。
+- 腰（也用 `LEG_MOTOR`）、手、頭沒有電壓 / armature 隨機化。電流大時的瞬間壓降沒有模擬。armature 範圍是估的。
+- 關掉：`KID_BATTERY_V=16.5 KID_ARMATURE_SCALE=1`。`tools/check_env.py` 的受控模式沒有關這兩項（也沒關 `joint_friction`）。
+
+**驗證**（8 台 headless，改前 / 改後同一支腳本）
+
+| | 改前 | 改後（預設） | 改後（16.5 V、×1） |
+|---|---|---|---|
+| 腿部 armature（PhysX 讀回） | 全部 0.03554 | 0.0285~0.0425，96 個值都不同；腰維持 0.0355 | 全部 0.03554 |
+| ω=3 力矩上限 env0..3 | 全部 7.765 | 5.637 / 6.338 / 5.549 / 6.687（= 公式，誤差 0） | 全部 7.765 |
+| 有效 K / (K_rand × s) | — | 相對誤差 5.5e-6 | 1.0e-6 |
+
+reset 後電壓有重抽；隨機動作 300 步沒有 NaN；`train.py` 64 台跑 2 iteration 正常，`env.yaml` 有記 `voltage_range`、`armature_distribution_params`。
+
+**還沒驗證**：訓練效果（追速、抗推會不會變差）。
+
+
+## 變更紀錄：2026-12-10（抬腳高度改量離地高度、後退多練）
+
+**起因**：之後要練上下板子。舊的 `gait_swing_height`（`clock.feet_swing_height_curve_rel`）量的是「擺動腳 link 原點 − 另一隻腳 link 原點」，
+兩腳站在不同高度時會算錯：上板子時擺動末段（目標 0）會看到 +h，被罰後學成不敢踩上去；下板子則是 −h。後退要多練。
+
+**改了什麼**
+
+| 檔案 | 改動 |
+|---|---|
+| `mdp/foot_clearance.py`（新） | `FeetSwingClearance`：離地高度 = 鞋底到腳底下地面最近的垂直距離。目標曲線、時鐘遮罩、push_grace 都跟舊版一樣。`foot_scanner_cfg`：每隻腳一個 RayCaster（14 × 10 cm、間距 2 cm、48 條，從原點上方 20 cm 垂直往下打，只打地形） |
+| `env_cfg.py` | `gait_swing_height` 改用 `FeetSwingClearance`（權重 −200、目標 5 cm 不變）；scene 多 `foot_scan_l` / `foot_scan_r`；`mode_probs` backward 0.2 → 0.35（正規化後 17% → 26%） |
+
+- 比較的點：腳掌外框內的射線（在射線位置算鞋底平面高度 − 地面），加上鞋底 4 個底角（附近 4 條射線地面一致才算）。
+- RayCaster 的 `offset` 和掃描格在 `ray_alignment="yaw"` 時只跟著 yaw 轉（`ray_caster.py:224`），不會跟腳掌 pitch / roll → 掃描格比腳掌大，再用外框篩選。
+- 平地、腳掌放平時跟舊版相同；腳尖朝下時量的是腳尖，所以比舊版（link 原點）嚴格。
+- 只有 reward 用，觀測沒變 → 可以 `--resume`。舊函式留著（`tools/test_swing_curve.py` 還在用）。
+
+**驗證**（`/tmp` 腳本，Play 設定、headless）
+
+| 測試 | 結果 |
+|---|---|
+| A1 平地站 2 秒 | 離地高度 ≤ 0.12 mm |
+| A2 同姿勢懸空，抬高 5 cm 前後相減 | 0.0500（誤差 < 1e-7） |
+| A3 整台前傾 10° 懸空 | = 外框最低角 z（誤差 3e-8） |
+| A4 合成資料：腳跟貼地、腳尖搭在 2 cm 板子邊緣 | 0.0（手算 0）；「最低點 − 最高地面」會是 −0.02 |
+| B1 跨平台邊緣懸空（5 種階高 1.3~2.6 cm，h 從地形原點 z / 6 獨立算） | 跟預期最大差 0.11 mm；舊版顯示 0 |
+| B2 跨邊緣站 1.5 秒、兩腳著地（3 台） | 新 −0.76 ~ +2.5 mm；舊 −11.7 / −13.8 / −16.5 mm |
+
+B2 的 +2.5 mm：腳掌傾斜、最低角離板子邊緣 < 1 cm → 底角不算，只靠射線（誤差 ≤ 間距 × tan 傾角）。對 reward 的影響 ≈ 0.001。
+`train.py` flat / steps 各 64 台 2 iteration 正常。
+
+**還沒驗證**：訓練效果。後退速度範圍是 −1.0 ~ −0.1 m/s（11/02 是 −0.3），實際做得到多快沒量過。

@@ -27,7 +27,7 @@ from .delayed_motor import DelayedDCMotorCfg
 # =============================================================================
 # kidurdf.urdf 用 scripts/tools/convert_urdf.py 轉出來的 USD（指令見 README）
 # 用環境變數 KID_USD_PATH 指定，或直接改這一行
-KID_USD_PATH = os.environ.get("KID_USD_PATH", "/home/xu/Downloads/kidurdf/USD/kid.usd")
+KID_USD_PATH = os.environ.get("KID_USD_PATH", "/home/xu/IsaacLab/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/kid/USD/kid.usd")
 
 # =============================================================================
 # 名稱
@@ -97,7 +97,7 @@ INIT_BASE_HEIGHT = (
 #   實機 P gain 一改（driver 的 /set_position_gain），K 要照 P × 0.0658 跟著改（舊堵轉 11.42 的係數；實測值見下面，係數 0.0841）。
 # armature 0.01 = 轉子慣量 × 減速比²，估計值（USD 沒有這個欄位），精確值要做系統辨識。
 #   這些都是規格書推出來的，不是量測值 —— 只有腿部 12 軸的 K / D 訓練時會被隨機化（env_cfg 的 actuator_gains）；
-#   armature 和腰、手、頭的增益都沒有隨機化。
+#   腰、手、頭的增益都沒有隨機化。（腿部 armature 2026-12-10 起有隨機化：env_cfg 的 KID_ARMATURE_SCALE）
 # 欄位對照：saturation_effort = 堵轉力矩 [N·m]（轉速-力矩曲線的起點，不是上限）
 #           effort_limit      = 力矩上限 [N·m]（最後再夾一次）
 #           velocity_limit    = 無載轉速 [rad/s]（曲線在這個轉速降到 0）
@@ -122,6 +122,9 @@ INIT_BASE_HEIGHT = (
 #   effort_limit 維持 10.2（約堵轉的 64%，比 70% 更保守）
 LEG_MOTOR = dict(saturation_effort=15.8262, effort_limit=10.2, velocity_limit=5.89008,
                  stiffness=72.861, damping=2.74712, armature=0.0355354, friction=0.166887, dynamic_friction=0.166887)
+# LEG_MOTOR 是在這個電壓量的 [V]。2026-12-10 起腿部 12 軸的電池電壓有隨機化（env_cfg 的 KID_BATTERY_V，
+# delayed_motor.py）：K、堵轉、無載轉速 × V / 16.5，D 不變。腰（也用 LEG_MOTOR）、手、頭沒有。
+LEG_MOTOR_VOLTAGE = 16.5
 # 手、頭（XM430-W350）：不給 policy 控制，只要能把姿勢撐住。
 #   P = 800 照同樣換算 K ≈ 20，剛好就是這個值；D 用舊值 1.6（反電動勢換算是 0.83），沒有重新調
 ARM_MOTOR = dict(saturation_effort=4.35, effort_limit=3.0, velocity_limit=5.226,
@@ -177,7 +180,7 @@ KID_CFG = ArticulationCfg(
     # 三組馬達。名稱 "legs" 會被 env_cfg.py（設定延遲步數）和 tools/check_env.py（讀阻尼）用到，不要改
     actuators={
         # 腿 = DCMotor + 控制延遲（delayed_motor.py）。延遲步數這裡先給 0，env_cfg.py 依 KID_DELAY_MS 設定
-        "legs": DelayedDCMotorCfg(joint_names_expr=LEG_JOINT_NAMES, **LEG_MOTOR),
+        "legs": DelayedDCMotorCfg(joint_names_expr=LEG_JOINT_NAMES, voltage_ref=LEG_MOTOR_VOLTAGE, **LEG_MOTOR),
         "waist": DCMotorCfg(joint_names_expr=["WaistJoint"], **LEG_MOTOR),     # 腰跟腿同型號
         "upper": DCMotorCfg(joint_names_expr=[n for n in UPPER_JOINT_NAMES if n != "WaistJoint"], **ARM_MOTOR),
     },

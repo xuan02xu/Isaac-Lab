@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from isaaclab.assets import Articulation
     from isaaclab.envs import ManagerBasedRLEnv
 
-__all__ = ["base_pitch_backward_l2", "flat_orientation_l2", "BaseHeightLow"]
+__all__ = ["ang_vel_xy_l2", "base_pitch_backward_l2", "flat_orientation_l2", "BaseHeightLow"]
 
 
 def base_pitch_backward_l2(
@@ -65,6 +65,19 @@ def flat_orientation_l2(
     pen = torch.sum(torch.square(asset.data.projected_gravity_b[:, :2]), dim=1)
     return pen * posture_scale(env, grace_scale)
 
+
+
+def ang_vel_xy_l2(
+    env: ManagerBasedRLEnv,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    grace_scale: float = 1.0,
+) -> torch.Tensor:
+    """= Isaac Lab 內建的 ang_vel_xy_l2（機身 roll / pitch 角速度²），倍率跟 flat_orientation_l2 一樣用 posture_scale：
+    被手扶著 / 剛放手時不罰、剛被推過乘 grace_scale（2026-12-10：權重加重後，不要妨礙被推時跨步救平衡）。
+    """
+    asset: Articulation = env.scene[asset_cfg.name]
+    pen = torch.sum(torch.square(asset.data.root_ang_vel_b[:, :2]), dim=1)
+    return pen * posture_scale(env, grace_scale)
 
 class BaseHeightLow(BaseHeightOverStanceFoot):
     """機身比站姿低超過 tolerance 的部分取平方（權重給負值）。比站姿高不罰。

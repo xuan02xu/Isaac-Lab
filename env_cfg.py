@@ -16,6 +16,7 @@ import isaaclab_tasks.manager_based.locomotion.velocity.mdp as mdp
 from isaaclab_tasks.manager_based.locomotion.velocity.velocity_env_cfg import LocomotionVelocityRoughEnvCfg
 
 from . import contract as C
+from .mdp import foot_clearance as clearance
 from .mdp import foot_orientation as foot
 from .mdp import gait_clock as clock
 from .mdp import hand_hold as hold
@@ -43,15 +44,15 @@ STAGE = 4
 #   1 站立        ：全部站立、不推
 #   2 推力站立    ：全部站立、用手推扶 + 瞬間推 0.2 m/s
 #   3 走路        ：站立 0.2（保留，免得忘記怎麼站）、用手推照開（只在站立時觸發，免得忘記第 2 階段）、不瞬間推
-#   4 推力走路    ：同 3，再加瞬間推 0.3 m/s（走路時也會被推）
+#   4 推力走路    ：同 3，再加瞬間推 0.6 m/s（走路時也會被推；2026-12-10 從 0.3 加大）
 # 每個階段的值寫在下面 STAGES；終端機另外設同名環境變數（例如 KID_PUSH=0.1）的話，以環境變數為準。
 # 4 個階段都不改觀測 / 動作 → 同一個 .pt 可以一路 --resume 下去。獎勵不用分階段改：站立類懲罰、步態時鐘本來就依
 # standing_mode 自動切換。
 STAGES = {
     1: dict(KID_STAND_RATIO=1.0, KID_HOLD="0", KID_PUSH=0.0, KID_MARCH=0.0),
-    2: dict(KID_STAND_RATIO=1.0, KID_HOLD="1", KID_PUSH=0.2, KID_MARCH=0.0),
-    3: dict(KID_STAND_RATIO=0.2, KID_HOLD="1", KID_PUSH=0.0, KID_MARCH=0.10),
-    4: dict(KID_STAND_RATIO=0.2, KID_HOLD="1", KID_PUSH=0.3, KID_MARCH=0.10),
+    2: dict(KID_STAND_RATIO=1.0, KID_HOLD="1", KID_PUSH=0.6, KID_MARCH=0.0),
+    3: dict(KID_STAND_RATIO=0.2, KID_HOLD="1", KID_PUSH=0.0, KID_MARCH=0.1),
+    4: dict(KID_STAND_RATIO=0.2, KID_HOLD="1", KID_PUSH=0.3, KID_MARCH=0.1),
 }
 if STAGE not in (0, *STAGES):
     raise ValueError(f"STAGE 只能是 0 / 1 / 2 / 3 / 4，收到 {STAGE!r}")
@@ -98,6 +99,16 @@ COM_CM = _env_pos("KID_COM_CM", 1.5)
 # 2026-12-09：BAM m3~m6 的摩擦會隨出力變大（m5 出力 5 N·m 時約多 1 N·m），PhysX 只能設常數 → 用隨機化涵蓋。
 # 0.8~3.0 → 約 0.13~0.50 N·m。設成 1 = 不隨機化。
 JOINT_FRICTION_SCALE = _env_range("KID_JOINT_FRICTION_SCALE", "0.8,3.0")
+# 腿部 armature（轉子反射慣量）的倍率，乘在 robot_cfg.py LEG_MOTOR 的 0.0355354 上（BAM 辨識值；每台、每顆各抽一次）。
+# 2026-12-10：範圍是估的，沒有量測依據。設成 1 = 不隨機化。
+ARMATURE_SCALE = _env_range("KID_ARMATURE_SCALE", "0.8,1.2")
+if ARMATURE_SCALE[0] <= 0.0:
+    raise ValueError(f"KID_ARMATURE_SCALE 下限要 > 0，收到 {ARMATURE_SCALE}")
+# 電池電壓 [V]（每次 reset 每台抽一次，腿部 12 軸共用）：K、堵轉力矩、無載轉速 × V / 16.5（robot_cfg.LEG_MOTOR_VOLTAGE），D 不變。
+# 2026-12-10：4S 鋰電池剛充飽實測 16.5 V；13.2 V = 3.3 V/顆。設成單一數字（例如 16.5）= 固定電壓。
+BATTERY_V = _env_range("KID_BATTERY_V", "13.2,16.5")
+if BATTERY_V[0] <= 0.0:
+    raise ValueError(f"KID_BATTERY_V 要 > 0，收到 {BATTERY_V}")
 
 PUSH_INTERVAL_S = _env_range("KID_PUSH_INTERVAL", "5")
 PUSH_GRACE_S = _env_pos("KID_PUSH_GRACE_S", 1.0)
@@ -122,8 +133,12 @@ HOLD_FORCE_SCALE = _env_pos("KID_HOLD_FORCE_SCALE", 1.0)
 HOLD_GRACE_S = _env_pos("KID_HOLD_GRACE_S", 1.0)
 
 TERRAIN = os.environ.get("KID_TERRAIN", "flat")
-if TERRAIN not in ("flat", "mixed"):
-    raise ValueError(f"KID_TERRAIN 只能是 flat / mixed，收到 {TERRAIN!r}")
+if TERRAIN not in ("flat", "mixed", "steps"):
+    raise ValueError(f"KID_TERRAIN 只能是 flat / mixed / steps，收到 {TERRAIN!r}")
+
+# 上下板子：板子高度 STEP_HEIGHT_RANGE（每一列 row 一個高度，從最低到最高線性分佈），板子寬 STEP_WIDTH
+STEP_HEIGHT_RANGE = (0.01, 0.03)   # [m] 1 ~ 3 cm
+STEP_WIDTH = 0.40                  # [m] 一階（一塊板子）的寬度；一步約 15 cm → 板子上可以踩 2~3 步
 
 KID_TERRAINS_CFG = TerrainGeneratorCfg(
     size=(5.0, 5.0),
@@ -145,6 +160,37 @@ KID_TERRAINS_CFG = TerrainGeneratorCfg(
         ),
         "slope_down": terrain_gen.HfInvertedPyramidSlopedTerrainCfg(
             proportion=0.15, slope_range=(0.0, 0.15), platform_width=1.5, border_width=0.25
+        ),
+    },
+)
+
+# KID_TERRAIN=steps：平地 + 上板子 + 下板子 + 隨機高低格子
+#   steps_down：中間平台最高，往外每 STEP_WIDTH 低一階（機器人從中間出生 → 往外走是下板子）
+#   steps_up  ：反過來，往外走是上板子
+#   boards    ：0.45 m 見方的格子，每格高度在 ±h 內隨機（h = 1~1.5 cm → 相鄰兩格高低差 0~3 cm，平均約 1 cm）
+KID_STEPS_TERRAINS_CFG = TerrainGeneratorCfg(
+    size=(5.0, 5.0),
+    border_width=20.0,
+    num_rows=10,
+    num_cols=20,
+    horizontal_scale=0.05,
+    vertical_scale=0.001,
+    slope_threshold=0.75,
+    use_cache=False,
+    curriculum=True,
+    sub_terrains={
+        "flat": terrain_gen.MeshPlaneTerrainCfg(proportion=0.20),
+        "steps_down": terrain_gen.MeshPyramidStairsTerrainCfg(
+            proportion=0.30, step_height_range=STEP_HEIGHT_RANGE, step_width=STEP_WIDTH,
+            platform_width=1.0, border_width=0.25,
+        ),
+        "steps_up": terrain_gen.MeshInvertedPyramidStairsTerrainCfg(
+            proportion=0.30, step_height_range=STEP_HEIGHT_RANGE, step_width=STEP_WIDTH,
+            platform_width=1.0, border_width=0.25,
+        ),
+        "boards": terrain_gen.MeshRandomGridTerrainCfg(
+            proportion=0.20, grid_width=0.45,
+            grid_height_range=(0.01, 0.015), platform_width=1.0,
         ),
     },
 )
@@ -213,7 +259,7 @@ class ActionsCfg:
     )
 
 
-_FWD, _LAT = (-0.3, 0.5), (-0.2, 0.2)
+_FWD, _LAT = (-0.3, 0.7), (-0.2, 0.2)
 _LIN_X, _LIN_Y = (_LAT, _FWD) if C.FORWARD_AXIS == 1 else (_FWD, _LAT)
 
 
@@ -225,7 +271,8 @@ class CommandsCfg:
         rel_standing_envs=STAND_RATIO,
         stand_flat_only=True,
         start_stand_range_s=(1.0, 2.0),
-        mode_probs={"forward": 0.25, "backward": 0.15, "lateral": 0.15, "turn": 0.15, "spin": 0.10, "mixed": 0.20,
+        # 2026-12-10：後退要多練 → backward 0.2 → 0.35（各模式機率會自動正規化：合計 1.35 → 後退 26%，原本 17%）
+        mode_probs={"forward": 0.25, "backward": 0.35, "lateral": 0.2, "turn": 0.15, "spin": 0.10, "mixed": 0.20,
                     "march": MARCH_PROB},
         forward_range=(0.1, _FWD[1]),
         backward_range=(_FWD[0], -0.1),
@@ -249,10 +296,12 @@ class RewardsCfg:
     termination_penalty = RewTerm(func=mdp.is_terminated, weight=-200.0)
 
     gait_contact = RewTerm(func=clock.feet_contact_schedule, weight=0.18, params={"sensor_cfg": FEET_CONTACT})
+    # 2026-12-10：抬腳高度改量「離地高度」（鞋底到腳底下地面最近的垂直距離，mdp/foot_clearance.py），為了上下板子。
+    # 舊版 clock.feet_swing_height_curve_rel 量「擺動腳 − 另一隻腳」，兩腳站在不同高度時會算錯。目標曲線、遮罩不變。
     gait_swing_height = RewTerm(
-        func=clock.feet_swing_height_curve_rel,
+        func=clearance.FeetSwingClearance,
         weight=-200.0,
-        params={"sensor_cfg": FEET_CONTACT, "asset_cfg": FEET, "target_height": 0.03},
+        params={"asset_cfg": FEET, "scanner_names": clearance.FOOT_SCANNER_NAMES, "target_height": 0.04},
     )
 
     feet_distance = RewTerm(
@@ -285,8 +334,10 @@ class RewardsCfg:
     feet_both_air = RewTerm(func=foot.feet_both_air, weight=-0.5, params={"sensor_cfg": FEET_CONTACT})
 
     lin_vel_z_l2 = RewTerm(func=mdp.lin_vel_z_l2, weight=-0.2)
-    ang_vel_xy_l2 = RewTerm(func=mdp.ang_vel_xy_l2, weight=-0.05)
-    flat_orientation_l2 = RewTerm(func=posture.flat_orientation_l2, weight=-1.0, params={"grace_scale": GRACE_SCALE})
+    # 2026-12-10：走路左右晃（model_1700 前進 0.3 m/s：roll 峰對峰 17°、roll 角速度 RMS 1.07 rad/s；model_1500 是 10°、0.64）
+    # → ang_vel_xy_l2 −0.05 → −0.2、flat_orientation_l2 −1 → −5；ang_vel_xy 改成自己的版本，被推 / 扶著時跟 flat_orientation 一樣放寬
+    ang_vel_xy_l2 = RewTerm(func=posture.ang_vel_xy_l2, weight=-0.2, params={"grace_scale": GRACE_SCALE})
+    flat_orientation_l2 = RewTerm(func=posture.flat_orientation_l2, weight=-5.0, params={"grace_scale": GRACE_SCALE})
     base_pitch_backward = RewTerm(
         func=posture.base_pitch_backward_l2, weight=-20.0, params={"max_back": -0.03, "grace_scale": GRACE_SCALE}
     )
@@ -393,6 +444,19 @@ class EventCfg:
         },
     ) if JOINT_FRICTION_SCALE != (1.0, 1.0) else None
 
+    # 腿部 armature 隨機化（startup，每台、每顆腿部關節抽一次；scale = 乘在 LEG_MOTOR 的 armature 上）。
+    # 跟 joint_friction 分開寫：同一個函式只給 armature_distribution_params 時不會動摩擦。腰、手、頭不變。
+    joint_armature = EventTerm(
+        func=mdp.randomize_joint_parameters,
+        mode="startup",
+        params={
+            "asset_cfg": LEGS,
+            "armature_distribution_params": ARMATURE_SCALE,
+            "operation": "scale",
+            "distribution": "uniform",
+        },
+    ) if ARMATURE_SCALE != (1.0, 1.0) else None
+
     reset_base = EventTerm(
         func=mdp.reset_root_state_uniform,
         mode="reset",
@@ -466,10 +530,17 @@ class KIDEnvCfg(LocomotionVelocityRoughEnvCfg):
             offset=ImuCfg.OffsetCfg(pos=(0.0, 0.0, 0.0), rot=(1.0, 0.0, 0.0, 0.0)),
             update_period=0.0,
         )
+        # 腳底地面掃描（只給 gait_swing_height 量離地高度用，不進觀測）。名稱 = clearance.FOOT_SCANNER_NAMES，順序 [左, 右]
+        for name, link, sign in zip(clearance.FOOT_SCANNER_NAMES, FEET_BODY_NAMES, (1.0, -1.0)):
+            setattr(self.scene, name, clearance.foot_scanner_cfg(link, sign))
         legs = self.scene.robot.actuators["legs"]
         legs.min_delay, legs.max_delay = (int(round(ms / 1000.0 / self.sim.dt)) for ms in DELAY_MS)
         print(f"[KIDEnvCfg] 控制延遲 = {legs.min_delay * self.sim.dt * 1000:.1f} ~ "
               f"{legs.max_delay * self.sim.dt * 1000:.1f} ms（{legs.min_delay} ~ {legs.max_delay} 個物理步；KID_DELAY_MS）")
+        legs.voltage_range = BATTERY_V
+        print(f"[KIDEnvCfg] 電池電壓 {BATTERY_V[0]:g}~{BATTERY_V[1]:g} V（KID_BATTERY_V；量測基準 {legs.voltage_ref:g} V）→ "
+              f"腿部 K、堵轉、無載轉速 ×{BATTERY_V[0] / legs.voltage_ref:.3f}~{BATTERY_V[1] / legs.voltage_ref:.3f}；"
+              f"腿部 armature ×{ARMATURE_SCALE[0]:g}~{ARMATURE_SCALE[1]:g}（KID_ARMATURE_SCALE）")
         print(f"[KIDEnvCfg] sim2real：觀測延遲 {OBS_DELAY_MS[0]:g}~{OBS_DELAY_MS[1]:g} ms（KID_OBS_DELAY_MS）、"
               f"IMU 安裝角 ±{IMU_TILT_DEG:g}°（KID_IMU_TILT_DEG）、陀螺儀零偏 ±{GYRO_BIAS:g} rad/s（KID_GYRO_BIAS）、"
               f"關節零點 ±{JOINT_OFFSET_DEG:g}°（KID_JOINT_OFFSET_DEG）、重心 ±{COM_CM:g} cm（KID_COM_CM）、"
@@ -494,9 +565,12 @@ class KIDEnvCfg(LocomotionVelocityRoughEnvCfg):
             self.scene.terrain.terrain_generator = None
         else:
             self.scene.terrain.terrain_type = "generator"
-            self.scene.terrain.terrain_generator = KID_TERRAINS_CFG.copy()
+            self.scene.terrain.terrain_generator = (
+                KID_STEPS_TERRAINS_CFG if TERRAIN == "steps" else KID_TERRAINS_CFG
+            ).copy()
         self.scene.terrain.max_init_terrain_level = None
-        print(f"[KIDEnvCfg] 地形 = {TERRAIN}（KID_TERRAIN；flat = 純平地、mixed = 平地 + 起伏 + 緩坡）")
+        print(f"[KIDEnvCfg] 地形 = {TERRAIN}（KID_TERRAIN；flat = 純平地、mixed = 平地 + 起伏 + 緩坡、"
+              f"steps = 平地 + 上下板子 {STEP_HEIGHT_RANGE[0] * 100:g}~{STEP_HEIGHT_RANGE[1] * 100:g} cm）")
         self.scene.height_scanner = None
         self.scene.env_spacing = 2.0
 
