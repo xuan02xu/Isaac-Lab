@@ -16,7 +16,6 @@ import isaaclab_tasks.manager_based.locomotion.velocity.mdp as mdp
 from isaaclab_tasks.manager_based.locomotion.velocity.velocity_env_cfg import LocomotionVelocityRoughEnvCfg
 
 from . import contract as C
-from .mdp import foot_clearance as clearance
 from .mdp import foot_orientation as foot
 from .mdp import gait_clock as clock
 from .mdp import hand_hold as hold
@@ -40,19 +39,20 @@ HIP_KNEE = HIP_YAW + HIP_ROLL + ["LthightJoint", "RthightJoint", "LcalvesJoint",
 # =============================================================================
 # 訓練階段：改這個數字就好（0 = 不分階段，站、走、手推全部混在一起 = 舊行為）
 # =============================================================================
-STAGE = 4
+STAGE = 3
 #   1 站立        ：全部站立、不推
-#   2 推力站立    ：全部站立、用手推扶 + 瞬間推 0.2 m/s
+#   2 推力站立    ：全部站立、用手推扶 + 瞬間推 0.6 m/s
 #   3 走路        ：站立 0.2（保留，免得忘記怎麼站）、用手推照開（只在站立時觸發，免得忘記第 2 階段）、不瞬間推
-#   4 推力走路    ：同 3，再加瞬間推 0.6 m/s（走路時也會被推；2026-12-10 從 0.3 加大）
+#   4 推力走路    ：同 3，再加瞬間推 0.5 m/s（走路時也會被推；2026-12-10 從 0.3 加大）
+#                   2026-12-16：站立時推 KID_PUSH_STAND、走路時推 KID_PUSH（依推的當下是不是站立模式）
 # 每個階段的值寫在下面 STAGES；終端機另外設同名環境變數（例如 KID_PUSH=0.1）的話，以環境變數為準。
 # 4 個階段都不改觀測 / 動作 → 同一個 .pt 可以一路 --resume 下去。獎勵不用分階段改：站立類懲罰、步態時鐘本來就依
 # standing_mode 自動切換。
 STAGES = {
     1: dict(KID_STAND_RATIO=1.0, KID_HOLD="0", KID_PUSH=0.0, KID_MARCH=0.0),
-    2: dict(KID_STAND_RATIO=1.0, KID_HOLD="1", KID_PUSH=0.6, KID_MARCH=0.0),
-    3: dict(KID_STAND_RATIO=0.2, KID_HOLD="1", KID_PUSH=0.0, KID_MARCH=0.1),
-    4: dict(KID_STAND_RATIO=0.2, KID_HOLD="1", KID_PUSH=0.3, KID_MARCH=0.1),
+    2: dict(KID_STAND_RATIO=1.0, KID_HOLD="1", KID_PUSH=0.7, KID_MARCH=0.0),
+    3: dict(KID_STAND_RATIO=0.2, KID_HOLD="1", KID_PUSH=0.0, KID_MARCH=0.0),
+    4: dict(KID_STAND_RATIO=0.2, KID_HOLD="1", KID_PUSH=0.4, KID_MARCH=0.0, KID_PUSH_STAND=0.7),
 }
 if STAGE not in (0, *STAGES):
     raise ValueError(f"STAGE 只能是 0 / 1 / 2 / 3 / 4，收到 {STAGE!r}")
@@ -65,6 +65,9 @@ def _d(name: str, default):
 
 
 PUSH_VEL = float(os.environ.get("KID_PUSH", _d("KID_PUSH", 0.0)))
+# 2026-12-16：站立模式時被推的力（m/s）。沒設 = 跟 KID_PUSH 一樣（舊行為）。STAGE 4 站立推 0.7（= STAGE 2）、走路推 KID_PUSH，
+# 避免一直練 STAGE 4 時忘掉 STAGE 2 的站立抗大推力（實測 model_2200：站立被推 0.6 存活 74%、1.0 只剩 11%）
+PUSH_STAND_VEL = float(os.environ.get("KID_PUSH_STAND", _d("KID_PUSH_STAND", PUSH_VEL)))
 
 # 2026-12-09：實機量測控制延遲約 6~9 ms（walking→driver 0.9 + 等迴圈 5.3 + 寫入 0.2），原本 20,40 沒涵蓋 → 下限改 5
 _delay = [float(x) for x in os.environ.get("KID_DELAY_MS", "5,40").split(",")]
@@ -259,7 +262,9 @@ class ActionsCfg:
     )
 
 
-_FWD, _LAT = (-0.3, 0.7), (-0.2, 0.2)
+# 2026-12-14：前進上限 0.7 → 0.5。GAIT_PERIOD 固定 0.6 s，model_6200 實測指令 0.6 / 0.7 只走到 0.45 / 0.50，
+#   追不到的指令只會讓它硬衝（推 ±0.5 時前進 0.6~0.7 倒 7/40，前進 0.2~0.5 倒 4/80）。
+_FWD, _LAT = (-0.5, 0.8), (-0.2, 0.2)
 _LIN_X, _LIN_Y = (_LAT, _FWD) if C.FORWARD_AXIS == 1 else (_FWD, _LAT)
 
 
@@ -272,7 +277,7 @@ class CommandsCfg:
         stand_flat_only=True,
         start_stand_range_s=(1.0, 2.0),
         # 2026-12-10：後退要多練 → backward 0.2 → 0.35（各模式機率會自動正規化：合計 1.35 → 後退 26%，原本 17%）
-        mode_probs={"forward": 0.25, "backward": 0.35, "lateral": 0.2, "turn": 0.15, "spin": 0.10, "mixed": 0.20,
+        mode_probs={"forward": 0.3, "backward": 0.3, "lateral": 0.2, "turn": 0.2, "spin": 0.15, "mixed": 0.15,
                     "march": MARCH_PROB},
         forward_range=(0.1, _FWD[1]),
         backward_range=(_FWD[0], -0.1),
@@ -292,16 +297,24 @@ class RewardsCfg:
     track_ang_vel_z_exp = RewTerm(
         func=mdp.track_ang_vel_z_world_exp, weight=1.0, params={"command_name": "base_velocity", "std": 0.5}
     )
+    # 2026-12-15：側移太慢（model_700 指令 vy −0.2 只走 −0.009）+ 側移時 vx 會漂。
+    #   track_lat_vel：只看 vy 的窄 std 追蹤（只在有側移指令時給分）；lateral_fwd_drift：側移時 vx 偏離指令就罰
+    track_lat_vel_exp = RewTerm(
+        func=clock.track_lat_vel_exp, weight=0.5, params={"command_name": "base_velocity", "std": 0.08}
+    )
+    lateral_fwd_drift = RewTerm(
+        func=clock.lateral_fwd_drift_l2, weight=-20.0, params={"command_name": "base_velocity"}
+    )
     alive = RewTerm(func=mdp.is_alive, weight=0.15)
     termination_penalty = RewTerm(func=mdp.is_terminated, weight=-200.0)
 
     gait_contact = RewTerm(func=clock.feet_contact_schedule, weight=0.18, params={"sensor_cfg": FEET_CONTACT})
-    # 2026-12-10：抬腳高度改量「離地高度」（鞋底到腳底下地面最近的垂直距離，mdp/foot_clearance.py），為了上下板子。
-    # 舊版 clock.feet_swing_height_curve_rel 量「擺動腳 − 另一隻腳」，兩腳站在不同高度時會算錯。目標曲線、遮罩不變。
+    # 2026-12-14：改回 12-10 之前的量法 clock.feet_swing_height_curve_rel（擺動腳 − 另一隻腳的相對高度），
+    # 權重 / 目標沿用 −800 / 0.04。離地高度版（mdp/foot_clearance.py，上下板子用）停用，腳底地面掃描也拿掉。
     gait_swing_height = RewTerm(
-        func=clearance.FeetSwingClearance,
-        weight=-200.0,
-        params={"asset_cfg": FEET, "scanner_names": clearance.FOOT_SCANNER_NAMES, "target_height": 0.04},
+        func=clock.feet_swing_height_curve_rel,
+        weight=-800.0,
+        params={"sensor_cfg": FEET_CONTACT, "asset_cfg": FEET, "target_height": 0.04},
     )
 
     feet_distance = RewTerm(
@@ -321,9 +334,17 @@ class RewardsCfg:
     stand_action_asym = RewTerm(func=clock.stand_action_asym_l2, weight=-0.5)
 
     feet_roll = RewTerm(func=foot.FeetRollL2, weight=-5.0, params={"asset_cfg": FEET, "grace_scale": GRACE_SCALE})
+    # 2026-12-14：擺動腳 pitch²（所有模式都平行抬腳，不要腳尖朝下戳地）。model_2500 擺動中腳尖平均朝下 ~11°：
+    #   0.19 rad² × 一隻腳在擺動 ≈ 0.037 × 10 = 每秒約 −0.37，跟原本 foot_pitch_ref（+0.5）拉得動的量差不多。
+    feet_swing_pitch = RewTerm(
+        func=foot.FeetSwingPitchL2,
+        weight=-10.0,
+        params={"asset_cfg": FEET, "sensor_cfg": FEET_CONTACT, "grace_scale": GRACE_SCALE},
+    )
+    # 2026-12-14：先關閉（原本 weight=0.5）。用 0 不直接刪：tools/gait_logger.py 會 get_term_cfg("foot_pitch_ref")
     foot_pitch_ref = RewTerm(
         func=foot.FootPitchReference,
-        weight=0.5,
+        weight=0.0,
         params={"asset_cfg": FEET, "knots": foot.PITCH_REF_KNOTS, "sigma": 0.1, "full_speed": 0.3},
     )
     feet_touchdown_chatter = RewTerm(
@@ -360,7 +381,12 @@ class RewardsCfg:
     joint_deviation_hip_roll = RewTerm(
         func=clock.joint_deviation_l1_grace,
         weight=-0.5,
-        params={"asset_cfg": SceneEntityCfg("robot", joint_names=HIP_ROLL), "grace_scale": GRACE_SCALE},
+        # 2026-12-15：lat_cmd_thresh → 有側移指令時不罰（側移要靠髖 roll 把腳放到旁邊）
+        params={
+            "asset_cfg": SceneEntityCfg("robot", joint_names=HIP_ROLL),
+            "grace_scale": GRACE_SCALE,
+            "lat_cmd_thresh": 0.05,
+        },
     )
     swing_hip_roll = RewTerm(
         func=clock.swing_joint_deviation,
@@ -481,7 +507,11 @@ class EventCfg:
         func=push.push_and_mark,
         mode="interval",
         interval_range_s=PUSH_INTERVAL_S,
-        params={"velocity_range": {"x": (-PUSH_VEL, PUSH_VEL), "y": (-PUSH_VEL, PUSH_VEL)}, "grace_s": PUSH_GRACE_S},
+        params={
+            "velocity_range": {"x": (-PUSH_VEL, PUSH_VEL), "y": (-PUSH_VEL, PUSH_VEL)},
+            "stand_velocity_range": {"x": (-PUSH_STAND_VEL, PUSH_STAND_VEL), "y": (-PUSH_STAND_VEL, PUSH_STAND_VEL)},
+            "grace_s": PUSH_GRACE_S,
+        },
     )
 
     hand_hold = HAND_HOLD_TERM.copy() if HOLD_ON else None
@@ -530,9 +560,6 @@ class KIDEnvCfg(LocomotionVelocityRoughEnvCfg):
             offset=ImuCfg.OffsetCfg(pos=(0.0, 0.0, 0.0), rot=(1.0, 0.0, 0.0, 0.0)),
             update_period=0.0,
         )
-        # 腳底地面掃描（只給 gait_swing_height 量離地高度用，不進觀測）。名稱 = clearance.FOOT_SCANNER_NAMES，順序 [左, 右]
-        for name, link, sign in zip(clearance.FOOT_SCANNER_NAMES, FEET_BODY_NAMES, (1.0, -1.0)):
-            setattr(self.scene, name, clearance.foot_scanner_cfg(link, sign))
         legs = self.scene.robot.actuators["legs"]
         legs.min_delay, legs.max_delay = (int(round(ms / 1000.0 / self.sim.dt)) for ms in DELAY_MS)
         print(f"[KIDEnvCfg] 控制延遲 = {legs.min_delay * self.sim.dt * 1000:.1f} ~ "
@@ -547,7 +574,7 @@ class KIDEnvCfg(LocomotionVelocityRoughEnvCfg):
               f"腿部關節靜摩擦 ×{JOINT_FRICTION_SCALE[0]:g}~{JOINT_FRICTION_SCALE[1]:g}（KID_JOINT_FRICTION_SCALE）")
         print(f"[KIDEnvCfg] 訓練階段 STAGE = {STAGE}（env_cfg.py）"
               + (f"：{_STAGE}（同名環境變數優先）" if STAGE else "：不分階段（舊行為）"))
-        print(f"[KIDEnvCfg] 推力 ±{PUSH_VEL:g} m/s（KID_PUSH）、每 {PUSH_INTERVAL_S[0]:g}~{PUSH_INTERVAL_S[1]:g} s"
+        print(f"[KIDEnvCfg] 推力 走路 ±{PUSH_VEL:g} m/s（KID_PUSH）、站立 ±{PUSH_STAND_VEL:g} m/s（KID_PUSH_STAND）、每 {PUSH_INTERVAL_S[0]:g}~{PUSH_INTERVAL_S[1]:g} s"
               f"（KID_PUSH_INTERVAL）、被推後 {PUSH_GRACE_S:g} s 不算站立懲罰（KID_PUSH_GRACE_S）、"
               f"站立比例 {STAND_RATIO:g}（KID_STAND_RATIO）")
         print(f"[KIDEnvCfg] 被推 / 放手後的 grace 內：步態時鐘三項 + foot_pitch_ref 放寬、"
@@ -608,7 +635,7 @@ class KIDEnvCfg_PLAY(KIDEnvCfg):
             self.scene.terrain.terrain_generator.num_cols = 5
         self.observations.policy.enable_corruption = False
 
-        v = float(os.environ.get("PLAY_SPEED", 0.3))
+        v = float(os.environ.get("PLAY_SPEED", 0.0))
         s = float(os.environ.get("PLAY_SIDE", 0.0))
         w = float(os.environ.get("PLAY_YAW", 0.0))
         r = self.commands.base_velocity.ranges
@@ -649,6 +676,7 @@ class KIDEnvCfg_PLAY(KIDEnvCfg):
 
         push = float(os.environ.get("PLAY_PUSH", 0.0))
         self.events.push_robot.params["velocity_range"] = {"x": (-push, push), "y": (-push, push)}
+        self.events.push_robot.params["stand_velocity_range"] = {"x": (-push, push), "y": (-push, push)}  # Play 站 / 走同一個力
         if push > 0.0:
             lo, hi = self.events.push_robot.interval_range_s
             print(f"[PLAY_PUSH] 每 {lo:g}~{hi:g} 秒推一次，±{push} m/s（間隔用 KID_PUSH_INTERVAL 改）")

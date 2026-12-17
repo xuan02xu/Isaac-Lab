@@ -38,7 +38,10 @@ class KIDPPORunnerCfg(RslRlOnPolicyRunnerCfg):
     obs_groups = {"policy": ["policy"], "critic": ["critic"]}
     # 接續訓練（--resume）時，σ 低於這個值的維度拉回這個值（train.py 的 [KID] 區塊處理；None = 照 .pt 原值）。
     # 2026-12-09：STAGE 1 站立練完 σ 崩到 0.023，直接接 STAGE 3 走路 → 沒有探索、學成左右不對稱的跛腳步態。
-    # σ 本來就 ≥ 0.4 的維度不受影響，所以留著不會干擾之後正常的接續訓練。
+    # 2026-12-14：只在「換 STAGE」時拉（train.py 比對舊 run 的 params/env.yaml 裡的 kid_stage；讀不到也照拉）。
+    #   同一個 STAGE 接續時 σ 已經收斂，拉回 0.4 會白練幾百次：
+    #   22-16-19 從 23-52-44 的 model_6200（都是 stage 4，R 約 60、σ 0.13）接，σ 拉到 0.4，到 6650 次 R 才回到 60；
+    #   2026-12-14 不拉的同 STAGE 接續（15-50-21、17-51-06）前 50 次（TB 緩衝填滿）後就回到原本的 R。
     resume_noise_std_floor = 0.4
 
     # ── 網路（接續訓練時不能改）───────────────────────────────────────
@@ -62,6 +65,9 @@ class KIDPPORunnerCfg(RslRlOnPolicyRunnerCfg):
         # 2026-10-12：0.005 → 0.002。從 model_4096 接續 500 次，mean_std 從 0.40 一路漲到 0.59
         #   （每個關節每步 ±0.15 rad 的亂數，馬達又硬 → 訓練時站立被抖得很厲害），同時 reward 下降。
         #   接續訓練時 σ 從 .pt 讀回來，調小 entropy 讓它慢慢降下來。
+        # 2026-12-14 註記：現在的值是 0.004（12-12～12-13 的 stage 4 run 都用 0.004）。
+        #   2026-12-13_22-16-19 從 model_6200 再練 10000 次：σ 0.14 → 0.57、reward 從 61 掉到最低 −2.8，原因還沒確定
+        #   → 先不改這個值；每段練到 reward 持平就停，用實測挑 checkpoint。
         entropy_coef=0.004,
         num_learning_epochs=5,              # 每批收集到的資料重複訓練 5 輪
         num_mini_batches=4,                 # 每輪切成 4 個 mini-batch

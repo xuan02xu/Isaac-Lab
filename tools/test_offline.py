@@ -108,7 +108,12 @@ def make_env(cmd, steps, feet_pos=None, root_pos=None, root_quat=None, contact=N
     if contact is not None:
         f[:, :, :, 2] = contact.float().unsqueeze(1) * 20.0
     sensor = SimpleNamespace(data=SimpleNamespace(net_forces_w_history=f))
-    scene = {"robot": SimpleNamespace(data=data)}
+
+    def write_joint_state_to_sim(position, velocity, joint_ids=None, env_ids=None):
+        """Articulation.write_joint_state_to_sim 的替身：只改 data（沒有物理，body 位置不會跟著變）。"""
+        data.joint_pos, data.joint_vel = position.clone(), velocity.clone()
+
+    scene = {"robot": SimpleNamespace(data=data, write_joint_state_to_sim=write_joint_state_to_sim)}
     scene_obj = SimpleNamespace(sensors={"contact_forces": sensor}, __getitem__=None)
 
     class Scene(dict):
@@ -120,6 +125,7 @@ def make_env(cmd, steps, feet_pos=None, root_pos=None, root_quat=None, contact=N
     return SimpleNamespace(
         episode_length_buf=torch.tensor(steps), step_dt=0.02,
         command_manager=SimpleNamespace(get_command=lambda name: cmd), scene=sc,
+        sim=SimpleNamespace(forward=lambda: None),   # SimulationContext.forward 的替身（BaseHeightOverStanceFoot 量目標前會呼叫）
     )
 
 
@@ -233,6 +239,16 @@ try:
     check("量到離譜的值要報錯", False)
 except RuntimeError:
     check("量到離譜的值要報錯", True)
+# 2026-12-14：建 term 時關節還在 USD 的 0 度（直腿），要先寫成預設站姿、sim.forward() 之後才量。
+#   假的正向運動學：sim.forward() 被呼叫時才把腳換到站姿的位置 → 沒先寫站姿就量，會量到直腿的 0.47
+djp_bh = torch.full((1, 12), 0.3)
+env_bh = make_env(walk, [0], feet_pos=torch.zeros(1, 2, 3), root_pos=torch.tensor([[0, 0, 0.47]]), djp=djp_bh)
+rb_bh = env_bh.scene["robot"]
+env_bh.sim.forward = lambda: setattr(rb_bh.data, "body_pos_w", torch.tensor([[[0, 0, 0.04], [0, 0, 0.04]]]))
+term_bh = gc.BaseHeightOverStanceFoot(SimpleNamespace(params={"asset_cfg": FEET, "target_height": None}), env_bh)
+check("先寫入預設站姿 + sim.forward() 再量 → 0.43（不是直腿的 0.47）", abs(term_bh.target_height - 0.43) < 1e-6,
+      term_bh.target_height)
+check("寫入的關節角 = default_joint_pos", torch.equal(rb_bh.data.joint_pos, djp_bh), rb_bh.data.joint_pos[0, :3].tolist())
 
 print("== stand_still ==")
 jp = torch.full((2, 12), 0.1)

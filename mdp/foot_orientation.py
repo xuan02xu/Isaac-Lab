@@ -53,7 +53,7 @@ if TYPE_CHECKING:
     from isaaclab.managers import RewardTermCfg, SceneEntityCfg
     from isaaclab.sensors import ContactSensor
 
-__all__ = ["FeetRollL2", "FootPitchReference", "FeetEdgeGap", "feet_touchdown_chatter", "feet_both_air"]
+__all__ = ["FeetRollL2", "FeetSwingPitchL2", "FootPitchReference", "FeetEdgeGap", "feet_touchdown_chatter", "feet_both_air"]
 
 
 class _FootTiltTerm(ManagerTermBase):
@@ -67,7 +67,10 @@ class _FootTiltTerm(ManagerTermBase):
         super().__init__(cfg, env)
         asset_cfg = cfg.params["asset_cfg"]
         asset: Articulation = env.scene[asset_cfg.name]
-        # 跟 BaseHeightOverStanceFoot 一樣：reward manager 建立時機器人停在 init_state 的站姿
+        # reward manager 建立時關節其實還在 USD 的 0 度（直腿），不是 init_state 的站姿。
+        # env_cfg 裡 base_height（BaseHeightOverStanceFoot）排在前面，它的 __init__ 已經先把關節寫成預設站姿，
+        # 所以這裡量到的是站姿。順序換了也影響不大：KID 站姿的 thigh + calves + ankle 偏移加起來 ≈ 0，
+        # 直腿跟站姿量到的參考只差 0.08°（2026-12-14 實測：左腳 0.079°、右腳 0°）。
         base_q = asset.data.root_quat_w[0]                                    # (4,)
         foot_q = asset.data.body_quat_w[0, asset_cfg.body_ids]                # (2, 4)
         rel = quat_mul(quat_inv(base_q).expand_as(foot_q), foot_q)            # (2, 4) = R_base⁻¹ · R_foot
@@ -117,6 +120,39 @@ class FeetRollL2(_FootTiltTerm):
     def __call__(self, env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, grace_scale: float = 1.0) -> torch.Tensor:
         _, roll = self._tilt(env.scene[asset_cfg.name], asset_cfg)
         return torch.square(roll).sum(dim=1) * posture_scale(env, grace_scale)  # 兩隻腳加總，(N,)
+
+
+class FeetSwingPitchL2(_FootTiltTerm):
+    """擺動腳的腳掌 pitch²，兩隻腳加總（權重給負值）→ 所有模式都「平行抬腳」，不要腳尖朝下戳地。（2026-12-14）
+
+    為什麼加：foot_pitch_ref 關掉後沒有任何項管腳掌 pitch，model_2500 擺動中腳尖平均朝下 10~11.5°、
+    最多 23°（橫移 / 原地轉 / 前進都一樣）。
+
+    哪些時候算「擺動」：時鐘說擺動（相位 ≥ STANCE_RATIO，非站立模式；原地踏步算）**或** 腳實際沒著地。
+        只看時鐘 → 晚抬腳（時鐘說支撐、腳其實在空中）的那段不會被罰；
+        只看接觸 → 腳尖拖地也算「著地」，剛好躲過懲罰。兩個取聯集就都抓得到。
+    支撐中、真的踩在地上的腳不罰（平地上本來就是平的；斜坡上會等於坡度，不該罰）。
+    被手扶著 / 剛放手 = 0、剛被推過 × grace_scale（posture_scale，跟 feet_roll 一樣）：跨步救回平衡時腳掌難免歪。
+
+    參數（params）：
+        asset_cfg  : body_names = 兩隻腳 [左, 右]，preserve_order=True
+        sensor_cfg : 腳的接觸感測器，順序 [左, 右]
+        grace_scale: 剛被推過時的倍率
+    """
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        asset_cfg: SceneEntityCfg,
+        sensor_cfg: SceneEntityCfg,
+        grace_scale: float = 1.0,
+        stance_ratio: float = C.STANCE_RATIO,
+    ) -> torch.Tensor:
+        pitch, _ = self._tilt(env.scene[asset_cfg.name], asset_cfg)                   # (N, 2)
+        clock_swing = (leg_phase(env) >= stance_ratio) & ~is_standing(env).unsqueeze(1)
+        airborne = ~_in_contact(env, sensor_cfg)
+        swing = (clock_swing | airborne).float()
+        return (torch.square(pitch) * swing).sum(dim=1) * posture_scale(env, grace_scale)
 
 
 # 參考曲線：(腳的相位, 腳掌 pitch [rad])，線性內插、週期性（第一點和最後一點要同值）。

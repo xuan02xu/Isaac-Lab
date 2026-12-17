@@ -34,6 +34,18 @@ start_stand_range_s（2026-10-20）：每個 episode 一開始先站 start_stand
   （sim2/kid2026_core.py 的 k = Isaac 的 episode_length_buf），所以模擬「先站再走」跟實機的時序一致。
   stand_flat_only 時只有出生在平地的機器人會先站（理由同上）。
 
+adaptive_modes（2026-12-14）：依「各模式現在追得好不好」自動調整抽樣比例，練不好的多練、不讓任何一種被冷落而遺忘。
+  每台機器人在一段指令（resampling_time_range，10 秒）裡逐步累積「追蹤損失」
+      loss = 1 − ½ [exp(−|v_xy − cmd_xy|² / lin_std²) + exp(−(ω_z − cmd_ω)² / ang_std²)]   ∈ [0, 1]
+      （= track_lin_vel_xy_yaw_frame_exp / track_ang_vel_z_world_exp 兩項 reward 的「沒拿到的比例」；0 = 完全跟上）
+      開頭站立、被抽成站立的步不算；這段中途跌倒（terminated，不含 time_out）→ 這段直接記 1。
+  一段結束時把它的平均損失併進該模式的 EMA（adapt_ema，每段一次）。該模式累積 adapt_min_segments 段之前不調整。
+  抽樣比例 p_m ∝ mode_probs_m × clamp(loss_m / 加權平均 loss, 1/adapt_ratio_max, adapt_ratio_max)，
+  最後每個 mode_probs > 0 的模式保底 adapt_min_prob：p = 保底 + (1 − 模式數 × 保底) × 上面的比例。
+  mode_probs = 0 的模式永遠不抽（例如 STAGE 1、2 的 march）。
+  TensorBoard：Metrics/base_velocity/mode_p_<模式>（現在的抽樣比例）、mode_loss_<模式>（追蹤損失 EMA）。
+  adaptive_modes = False 時比例固定，但 mode_loss_* 照樣記錄 → 可以拿來看有沒有遺忘。
+
    各模式的最小速度要大於站立死區（contract.STAND_VEL_THRESH 0.064 m/s、STAND_ANG_THRESH 0.1 rad/s），
    否則會被 gait_clock.is_standing 判成站立模式、相位被凍結 → 下面的最小值都留了餘裕。
 """
@@ -47,6 +59,7 @@ import torch
 
 from isaaclab.envs.mdp.commands import UniformVelocityCommand, UniformVelocityCommandCfg
 from isaaclab.utils import configclass
+from isaaclab.utils.math import quat_apply_inverse, yaw_quat
 
 from .. import contract as C
 
@@ -78,7 +91,23 @@ class MotionModeVelocityCommand(UniformVelocityCommand):
         probs = torch.tensor([cfg.mode_probs.get(m, 0.0) for m in MODES], device=self.device)
         if probs.sum() <= 0:
             raise ValueError("[MotionModeVelocityCommand] mode_probs 全部是 0")
-        self.mode_probs = probs / probs.sum()                     # 正規化成加總 = 1
+        self._base_probs = probs / probs.sum()                    # 使用者設定的比例（正規化成加總 = 1）
+        # 自動調整用：每種模式的追蹤損失 EMA、累積了幾段；每台目前這一段的損失累加
+        nm = len(MODES)
+        self._mode_loss = torch.zeros(nm, device=self.device)
+        self._mode_count = torch.zeros(nm, device=self.device)
+        self._seg_sum = torch.zeros(self.num_envs, device=self.device)
+        self._seg_n = torch.zeros(self.num_envs, device=self.device)
+        self._in_reset = False
+        for m in MODES:
+            self.metrics[f"mode_p_{m}"] = torch.zeros(self.num_envs, device=self.device)
+            self.metrics[f"mode_loss_{m}"] = torch.zeros(self.num_envs, device=self.device)
+        self.mode_probs = self._base_probs.clone()
+        self._update_mode_probs()                                 # 保底比例一開始就套用
+        if cfg.adaptive_modes:
+            print(f"[MotionModeVelocityCommand] 模式比例自動調整：保底 {cfg.adapt_min_prob:g}、倍率 1/{cfg.adapt_ratio_max:g}~"
+                  f"{cfg.adapt_ratio_max:g}、每模式 {cfg.adapt_min_segments} 段後開始調、EMA {cfg.adapt_ema:g}/段；"
+                  f"起始比例 { {m: round(v, 3) for m, v in zip(MODES, self.mode_probs.tolist()) if v > 0} }")
         # 每台機器人目前的模式（索引），給除錯 / 分析用；一開始先當成 mixed
         self.mode = torch.full((self.num_envs,), MODES.index("mixed"), dtype=torch.long, device=self.device)
         self._flat_cols = None          # stand_flat_only：每一欄是不是平地 (num_cols,) bool；None = 全部當平地
@@ -130,7 +159,11 @@ class MotionModeVelocityCommand(UniformVelocityCommand):
         return ~inside | self._flat_cols[col.clamp(0, nc - 1)]
 
     def reset(self, env_ids: Sequence[int] | None = None) -> dict[str, float]:
-        extras = super().reset(env_ids)                       # 重抽這一段的走路指令（10 秒計時從現在開始）
+        self._in_reset = True                                 # _resample_command 結算上一段時要知道是不是因為跌倒而重置
+        try:
+            extras = super().reset(env_ids)                   # 重抽這一段的走路指令（10 秒計時從現在開始）
+        finally:
+            self._in_reset = False
         ids = torch.arange(self.num_envs, device=self.device) if env_ids is None or env_ids == slice(None) \
             else torch.as_tensor(env_ids, dtype=torch.long, device=self.device)
         if len(ids) > 0:
@@ -154,6 +187,62 @@ class MotionModeVelocityCommand(UniformVelocityCommand):
         self.vel_command_b[holding] = 0.0
         self._held = holding
 
+    def _update_metrics(self):
+        super()._update_metrics()
+        # 這一步的追蹤損失（量法跟 track_lin_vel_xy_yaw_frame_exp / track_ang_vel_z_world_exp 一樣）
+        d = self.robot.data
+        v = quat_apply_inverse(yaw_quat(d.root_quat_w), d.root_lin_vel_w)[:, :2]
+        lin = torch.exp(-torch.square(v - self.vel_command_b[:, :2]).sum(dim=1) / self.cfg.adapt_lin_std**2)
+        ang = torch.exp(-torch.square(d.root_ang_vel_w[:, 2] - self.vel_command_b[:, 2]) / self.cfg.adapt_ang_std**2)
+        loss = 1.0 - 0.5 * (lin + ang)
+        holding = self._env.episode_length_buf < self._stand_until
+        valid = (~self.is_standing_env & ~holding).float()   # 站著的步不算（那不是在練這個模式）
+        self._seg_sum += loss * valid
+        self._seg_n += valid
+        for i, m in enumerate(MODES):
+            self.metrics[f"mode_p_{m}"][:] = self.mode_probs[i]
+            self.metrics[f"mode_loss_{m}"][:] = self._mode_loss[i]
+
+    def _finish_segments(self, env_ids: torch.Tensor):
+        """env_ids 這幾台的上一段指令結束：平均損失併進該模式的 EMA，然後清空累加。全部用 tensor 運算，不同步 GPU。"""
+        n = self._seg_n[env_ids]
+        seg = self._seg_sum[env_ids] / n.clamp(min=1.0)
+        if self._in_reset:
+            tm = getattr(self._env, "termination_manager", None)
+            if tm is not None:
+                seg = torch.where(tm.terminated[env_ids], torch.ones_like(seg), seg)   # 跌倒 → 這段記 1
+        has = (n > 0).float()
+        modes = self.mode[env_ids]
+        nm = len(MODES)
+        cnt = torch.zeros(nm, device=self.device).scatter_add_(0, modes, has)
+        tot = torch.zeros(nm, device=self.device).scatter_add_(0, modes, seg * has)
+        mean = tot / cnt.clamp(min=1.0)
+        # k 段一起進來 = EMA 連續更新 k 次（每次都往同一個平均靠）；第一次有資料就直接用它當起點
+        a = 1.0 - (1.0 - self.cfg.adapt_ema) ** cnt
+        a = torch.where(self._mode_count == 0, torch.ones_like(a), a)
+        self._mode_loss = torch.where(cnt > 0, self._mode_loss + a * (mean - self._mode_loss), self._mode_loss)
+        self._mode_count += cnt
+        self._seg_sum[env_ids] = 0.0
+        self._seg_n[env_ids] = 0.0
+
+    def _update_mode_probs(self):
+        """依各模式的追蹤損失算抽樣比例（adaptive_modes = False 時只套保底）。全部用 tensor 運算。"""
+        base = self._base_probs
+        active = base > 0
+        ratio = torch.ones_like(base)
+        if self.cfg.adaptive_modes:
+            ready = active & (self._mode_count >= self.cfg.adapt_min_segments)
+            rf = ready.float()
+            mean_loss = (base * self._mode_loss * rf).sum() / (base * rf).sum().clamp(min=1e-9)
+            r = self.cfg.adapt_ratio_max
+            adapt = (self._mode_loss / mean_loss.clamp(min=1e-6)).clamp(1.0 / r, r)
+            ratio = torch.where(ready, adapt, ratio)
+        w = base * ratio
+        p = w / w.sum()
+        k = active.sum()
+        floor = torch.clamp(torch.full_like(p, self.cfg.adapt_min_prob), max=1.0 / k.float())
+        self.mode_probs = torch.where(active, floor + (1.0 - k * floor) * p, torch.zeros_like(p))
+
     def march_mask(self) -> torch.Tensor:
         """現在正在原地踏步的 env（gait_clock.is_marching 用）。(N,) bool
 
@@ -175,6 +264,9 @@ class MotionModeVelocityCommand(UniformVelocityCommand):
             p = min(self.cfg.rel_standing_envs / self._flat_frac, 1.0)
             lucky = torch.rand(len(env_ids), device=self.device) < p
             self.is_standing_env[env_ids] = lucky & self._on_flat(env_ids)
+        # 上一段結束：結算追蹤損失、更新抽樣比例，再照新的比例抽模式
+        self._finish_segments(env_ids)
+        self._update_mode_probs()
         # 每台機器人照 mode_probs 抽一個模式
         mode = torch.multinomial(self.mode_probs, len(env_ids), replacement=True)
         self.mode[env_ids] = mode
@@ -227,6 +319,27 @@ class MotionModeVelocityCommandCfg(UniformVelocityCommandCfg):
 
     mode_probs: dict = {"mixed": 1.0}
     """各模式被抽到的比例（不用加總成 1，會自動正規化）。預設只有 mixed = 原本的行為。"""
+
+    adaptive_modes: bool = False
+    """True = 依各模式的追蹤損失自動調整抽樣比例（說明見檔案開頭）。False = 固定 mode_probs（仍套保底、仍記錄損失）。"""
+
+    adapt_min_prob: float = 0.06
+    """每個 mode_probs > 0 的模式最少佔多少（防遺忘的保底）。模式太多放不下時自動降成 1 / 模式數。"""
+
+    adapt_ratio_max: float = 3.0
+    """相對 mode_probs 最多放大 / 縮小幾倍。"""
+
+    adapt_ema: float = 0.01
+    """每結束一段指令，該模式損失 EMA 往這段的平均靠多少。0.01 ≈ 看最近 100 段。"""
+
+    adapt_min_segments: int = 50
+    """一個模式累積幾段之後才開始調整它的比例（資料太少時雜訊大）。"""
+
+    adapt_lin_std: float = 0.2
+    """追蹤損失的線速度容許誤差 [m/s]，跟 track_lin_vel_xy_exp 的 std 一致。"""
+
+    adapt_ang_std: float = 0.5
+    """追蹤損失的角速度容許誤差 [rad/s]，跟 track_ang_vel_z_exp 的 std 一致。"""
 
     forward_range: tuple[float, float] = (0.1, 0.5)      # m/s，往前
     backward_range: tuple[float, float] = (-0.3, -0.1)   # m/s，往後（負值）

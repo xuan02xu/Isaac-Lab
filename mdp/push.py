@@ -34,19 +34,42 @@ __all__ = ["push_and_mark"]
 ATTR = "_kid_push"
 
 
+def _is_zero(rng: dict[str, tuple[float, float]]) -> bool:
+    return all(lo == 0.0 and hi == 0.0 for lo, hi in rng.values())
+
+
 def push_and_mark(
     env: ManagerBasedRLEnv,
     env_ids: torch.Tensor,
     velocity_range: dict[str, tuple[float, float]],
     grace_s: float = 0.0,
+    stand_velocity_range: dict[str, tuple[float, float]] | None = None,
 ):
     """推 env_ids 這幾台（速度加上 velocity_range 內的亂數），並記錄被推的時間。
 
-    velocity_range 全部是 0（KID_PUSH=0）時什麼都不做 —— 也不記錄，不然每次「推 0」都會讓站立懲罰暫停。
+    stand_velocity_range（2026-12-16）：有給的話，推的當下是站立模式（gait_clock.is_standing，看指令）的那幾台
+    改用這個範圍，走路的用 velocity_range。用途：STAGE 4 站立推大力、走路推小力，同一批資料兩種都有，
+    站立抗推不會因為只練小推力而退化。None → 全部用 velocity_range（跟以前一樣）。
+
+    範圍全部是 0 的那一組什麼都不做 —— 也不記錄，不然每次「推 0」都會讓站立懲罰暫停。
     """
-    if all(lo == 0.0 and hi == 0.0 for lo, hi in velocity_range.values()):
+    if stand_velocity_range is None:
+        groups = [(env_ids, velocity_range)]
+    else:
+        from .gait_clock import is_standing   # 函式內 import：避免模組互相 import
+
+        ids = torch.as_tensor(env_ids, device=env.device, dtype=torch.long)
+        stand = is_standing(env)[ids]
+        groups = [(ids[stand], stand_velocity_range), (ids[~stand], velocity_range)]
+    pushed = []
+    for ids_g, rng in groups:
+        if len(ids_g) == 0 or _is_zero(rng):
+            continue
+        push_by_setting_velocity(env, ids_g, rng)
+        pushed.append(ids_g)
+    if not pushed:
         return
-    push_by_setting_velocity(env, env_ids, velocity_range)
+    env_ids = torch.cat([torch.as_tensor(i, device=env.device, dtype=torch.long) for i in pushed])
     st = getattr(env, ATTR, None)
     if st is None:
         st = SimpleNamespace(step=torch.full((env.num_envs,), -10**9, dtype=torch.long, device=env.device), grace_steps=0)

@@ -67,6 +67,8 @@ __all__ = [
     "feet_distance_signed",
     "swing_joint_deviation",
     "joint_deviation_l1_grace",
+    "track_lat_vel_exp",
+    "lateral_fwd_drift_l2",
     "recently_pushed",
     "being_held",
     "hold_recovering",
@@ -432,17 +434,71 @@ def joint_deviation_l1_grace(
     env: ManagerBasedRLEnv,
     asset_cfg: SceneEntityCfg,
     grace_scale: float = 1.0,
+    lat_cmd_thresh: float | None = None,
+    left_axis: int = _LEFT_AXIS,
 ) -> torch.Tensor:
     """= Isaac Lab 內建的 joint_deviation_l1（關節偏離預設角的 L1），被推 / 剛放手的 grace 內乘 grace_scale。
 
     給 joint_deviation_hip_roll 用（2026-11-02）：被往側邊推時要張開髖 roll 跨步，整項照罰會壓住跨步。
     grace_scale = 1 → 跟內建的完全一樣。
+    lat_cmd_thresh（2026-12-15）：有給的話，側移指令 |橫向| ≥ 它時整項 = 0（跟 swing_hip_roll 一樣），
+    側移要靠髖 roll 把腳放到旁邊，照罰會壓住側移。None → 跟以前一樣。
     """
     asset: Articulation = env.scene[asset_cfg.name]
     angle = asset.data.joint_pos[:, asset_cfg.joint_ids] - asset.data.default_joint_pos[:, asset_cfg.joint_ids]
     pen = torch.sum(torch.abs(angle), dim=1)                                            # 內建版本的式子
     one = torch.ones_like(pen)
-    return pen * torch.where(push_grace(env), torch.full_like(one, grace_scale), one)
+    pen = pen * torch.where(push_grace(env), torch.full_like(one, grace_scale), one)
+    if lat_cmd_thresh is not None:
+        lat = env.command_manager.get_command("base_velocity")[:, left_axis].abs()
+        pen = pen * (lat < lat_cmd_thresh).float()
+    return pen
+
+
+def _vel_yaw_frame(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """機身線速度轉到 yaw frame（只轉 yaw），(N, 2)，軸的順序跟速度指令一樣。"""
+    asset: Articulation = env.scene["robot"]
+    v = quat_apply_inverse(yaw_quat(asset.data.root_quat_w), asset.data.root_lin_vel_w[:, :3])
+    return v[:, :2]
+
+
+def track_lat_vel_exp(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    std: float,
+    lat_cmd_thresh: float = 0.05,
+    left_axis: int = _LEFT_AXIS,
+) -> torch.Tensor:
+    """只看橫向速度的追蹤 exp(-(v_左 - 指令_左)² / std²)，只在有側移指令（|橫向| ≥ lat_cmd_thresh）時給分。（2026-12-15）
+
+    track_lin_vel_xy_exp 的 std = 0.2，跟側移指令 0.08~0.2 同一量級：站著不動也能拿 0.37~0.85，
+    側移的誘因太小。這一項 std 小，0 m/s 跟 0.1 m/s 的分數差很多。
+    """
+    cmd = env.command_manager.get_command(command_name)
+    v = _vel_yaw_frame(env)
+    err = torch.square(v[:, left_axis] - cmd[:, left_axis])
+    active = (cmd[:, left_axis].abs() >= lat_cmd_thresh).float()
+    return torch.exp(-err / std**2) * active
+
+
+def lateral_fwd_drift_l2(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    lat_cmd_thresh: float = 0.05,
+    left_axis: int = _LEFT_AXIS,
+) -> torch.Tensor:
+    """有側移指令時，前後速度偏離指令的 L2：(v_前 - 指令_前)²。（2026-12-15）
+
+    純側移（指令 vx = 0）時要 vx 也是 0，不要邊橫移邊往前 / 往後漂。
+    mixed 模式（vx 也有指令）一樣適用：罰的是偏離指令，不是罰 vx 本身。
+    被推 / 剛放手的 grace 內不罰（被推本來就會往前後動）。
+    """
+    fwd_axis = 1 - left_axis
+    cmd = env.command_manager.get_command(command_name)
+    v = _vel_yaw_frame(env)
+    err = torch.square(v[:, fwd_axis] - cmd[:, fwd_axis])
+    active = (cmd[:, left_axis].abs() >= lat_cmd_thresh) & ~push_grace(env)
+    return err * active.float()
 
 
 def stand_still(
@@ -545,9 +601,11 @@ class BaseHeightOverStanceFoot(ManagerTermBase):
 
     為什麼寫成 class（ManagerTermBase）：需要在環境建立時「量一次」目標值，
     之後每一步重複用。Isaac Lab 在 sim.reset() + scene.update() 之後才建立 reward manager
-    （manager_based_env.py 的 __init__），那時候機器人就停在 init_state 的站姿上，
-    所以在 __init__ 量到的就是「預設站姿」下 base 相對腳掌原點的高度 ——
+    （manager_based_env.py 的 __init__），但那時候只有機身位置是 init_state 的，關節還在 USD 的 0 度（直腿）——
+    init_state 的關節角要等第一次 reset 才寫進去。所以 __init__ 先把關節寫成預設站姿（default_joint_pos）、
+    sim.forward() 更新正向運動學再量，量到的才是「預設站姿」下 base 相對腳掌原點的高度 ——
     跟 USD、站姿、link 原點偏移全部自動對上，不用手動量。
+    2026-12-14 之前沒有先寫站姿：量到直腿的 0.2891 m，真正的站姿是 0.2491 m（目標高了 4 cm）。
 
     參數（params）：
         asset_cfg     : body_names = 兩隻腳 [左, 右]，preserve_order=True
@@ -561,6 +619,11 @@ class BaseHeightOverStanceFoot(ManagerTermBase):
         target = cfg.params.get("target_height", None)
         if target is None:
             asset = env.scene[asset_cfg.name]
+            # 關節還在 USD 的 0 度（直腿）→ 先寫成預設站姿、更新正向運動學再量（見上面說明）。
+            # 之後第一次 reset 會把整個狀態重寫，所以這裡改關節不影響訓練。
+            q0 = asset.data.default_joint_pos.clone()
+            asset.write_joint_state_to_sim(q0, torch.zeros_like(q0))
+            env.sim.forward()
             feet_z = asset.data.body_pos_w[:, asset_cfg.body_ids, 2]          # (N, 2)
             # 站姿下兩腳都著地 → 用兩腳平均當地面；再對所有 env 取平均成一個數字
             h = (asset.data.root_pos_w[:, 2] - feet_z.mean(dim=1)).mean().item()
